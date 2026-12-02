@@ -60,7 +60,10 @@
 // Exported surface: sweepRecords (see SWEEPER_EXPORTS).
 
 import { appendFile, mkdir, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { statSync } from 'node:fs';
 import path from 'node:path';
+import { BoardStore } from '../board/store.mjs';
+import { tryClaimSessionCleanup, finishSessionCleanup } from '../board/commands.mjs';
 
 import { PeerPolicyError } from './chain.mjs';
 import { appendIndexEvent, INDEX_FILE, readIndex } from './records.mjs';
@@ -279,10 +282,11 @@ async function deleteCodexThread(id, deps) {
   }
   try {
     await client.archive(id);
-    await client.remove(id);
+    const removed = await client.remove(id);
+    if (deps.boardClaim && removed !== true) return { action, state: 'deferred', uncertain: true, note: 'Thread deletion unconfirmed' };
     return { action, state: 'deleted', note: null };
   } catch (error) {
-    return { action, state: isUnavailable(error) ? 'deferred' : 'failed', note: errorNote(error) };
+    return { action, state: isUnavailable(error) ? 'deferred' : 'failed', uncertain: true, note: errorNote(error) };
   }
 }
 
@@ -368,14 +372,22 @@ async function archiveDshTask(source, revision, deps) {
   if (client === null || client === undefined) {
     return { action, state: 'deferred', note: NOTE_BRIDGE_UNAVAILABLE };
   }
+  // DSH archives by task ID. Verify that the claim covers the session this task would archive.
+  if (deps.boardClaim) {
+    let dossier;
+    try { dossier = await client.dossier(source); }
+    catch (error) { return { action, state: 'deferred', note: errorNote(error) }; }
+    if (dossier?.sessionId !== deps.boardClaim.sessionId) return { action, state: 'deferred', note: 'DSH session binding changed' };
+  }
   try {
     const outcome = await client.archive(source, revision === undefined ? null : revision);
     if (isObject(outcome) && outcome.archived === false) {
-      return { action, state: 'failed', note: archiveFailureNote(outcome) };
+      return { action, state: 'failed', uncertain: outcome.outcome === 'unknown', note: archiveFailureNote(outcome) };
     }
+    if (deps.boardClaim && outcome?.archived !== true) return { action, state: 'deferred', uncertain: true, note: 'Archive unconfirmed' };
   } catch (error) {
     // "Already archived" is the outcome we wanted, not a failure.
-    if (!isAlreadyArchived(error)) return { action, state: isUnavailable(error) ? 'deferred' : 'failed', note: errorNote(error) };
+    if (!isAlreadyArchived(error)) return { action, state: isUnavailable(error) ? 'deferred' : 'failed', uncertain: true, note: errorNote(error) };
   }
   // The physical cleanup is a separate, tolerated step: its outcome (or the error code) is
   // reported in the note, but a cleanup failure never turns an archived session into failed.
@@ -605,22 +617,53 @@ export async function sweepRecords({
 
       const refKey = sessionRefKey(harness, id);
       if (recordFileExists === undefined) recordFileExists = recordPath !== null && (await entryExists(recordPath, deps.stat));
+      const protectedRef = stillReferenced.has(refKey) || handledThisSweep.has(refKey);
+      const target = { harness, sessionId: id };
+      let claimStore;
       let outcome;
-      if (stillReferenced.has(refKey) || handledThisSweep.has(refKey)) {
+      try {
+        if (actionForHarness(harness) !== 'skip' && statSync(path.join(stateDir, 'board.sqlite'), { throwIfNoEntry: false })) {
+          if (!id.trim()) throw new Error('Board session ID unavailable');
+          // Opening read-only first also rejects corrupt or empty Board files without initializing them.
+          const reader = new BoardStore({ stateDir, readOnly: true });
+          let reasons;
+          try {
+            reasons = reader.db.prepare('SELECT reason FROM session_pins WHERE harness=? AND session_id=?').all(harness, id).map(row => row.reason);
+          } finally { reader.close(); }
+          if (!reasons.length && !isDryRun && !protectedRef && recordFileExists) {
+            claimStore = new BoardStore({ stateDir });
+            const claim = tryClaimSessionCleanup(claimStore, target);
+            if (!claim.claimed) reasons = claim.reasons;
+          }
+          if (reasons.includes('cleaned')) {
+            outcome = { action: actionForHarness(harness), state: harness === DSH ? 'archived' : 'deleted', note: 'Board cleanup already confirmed' };
+          } else if (reasons.length) throw new Error('Board retention: ' + reasons.join(', '));
+        }
+      } catch (error) {
+        claimStore?.close();
+        deferred.push({ recordId, harness, id, note: errorNote(error) });
+        continue;
+      }
+      if (outcome) {
+        claimStore?.close();
+      } else if (protectedRef) {
         // Either a kept/not-yet-due record still owns this session, or another due
         // record already handled the very same session earlier in THIS sweep.
         outcome = { action: actionForHarness(harness), state: 'skipped', note: NOTE_SESSION_STILL_REFERENCED };
       } else if (!recordFileExists) {
         outcome = { action: 'skip', state: 'skipped', note: NOTE_RECORD_FILE_MISSING };
       } else {
-        outcome = await executeSession({
-          harness,
-          id,
-          source,
-          revision: session.revision,
-          dryRun: isDryRun,
-          deps,
-        });
+        try {
+          outcome = await executeSession({ harness, id, source, revision: session.revision, dryRun: isDryRun,
+            deps: claimStore ? { ...deps, boardClaim: target } : deps });
+          if (claimStore && !outcome.uncertain) {
+            finishSessionCleanup(claimStore, { ...target, cleaned: ['deleted', 'archived'].includes(outcome.state) });
+          }
+          if (claimStore && outcome.uncertain) {
+            deferred.push({ recordId, harness, id, note: outcome.note });
+            continue;
+          }
+        } finally { claimStore?.close(); }
         if (outcome.state !== 'deferred') handledThisSweep.add(refKey);
       }
       actions.push({

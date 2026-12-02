@@ -6,7 +6,7 @@ import { fail } from '../contracts.mjs';
 const harnesses = ['codex', 'claude-code', 'antigravity', 'dsh'];
 const states = ['ready', 'running', 'parking', 'parked', 'wake_pending', 'settled', 'unknown'];
 const sqlEnum = values => values.map(value => `'${value}'`).join(',');
-const schema = `
+const observationSchema = `
   CREATE TABLE workers (
     worker_id TEXT PRIMARY KEY,
     tree_id TEXT NOT NULL,
@@ -37,7 +37,31 @@ const schema = `
   ) STRICT;
   CREATE INDEX board_events_tree ON board_events(tree_id,seq);
   CREATE INDEX board_events_worker ON board_events(worker_id,seq);
-  PRAGMA user_version=1;
+`;
+const commandSchema = `
+  CREATE TABLE commands (
+    command_id TEXT PRIMARY KEY, issuer TEXT NOT NULL, caller_worker_id TEXT,
+    owner TEXT NOT NULL, root_task TEXT NOT NULL, target TEXT NOT NULL REFERENCES workers(worker_id),
+    expected_control_rev INTEGER NOT NULL CHECK(expected_control_rev >= 0), expected_attempt_id TEXT NOT NULL,
+    action TEXT NOT NULL CHECK(action IN ('queued','hold','preempt','wake')),
+    payload TEXT NOT NULL CHECK(json_type(payload)='object'), created_at INTEGER NOT NULL,
+    consumed INTEGER NOT NULL DEFAULT 0 CHECK(consumed IN (0,1))
+  ) STRICT;
+  CREATE INDEX commands_mailbox ON commands(owner,root_task,target,consumed);
+  CREATE TABLE command_receipts (
+    command_id TEXT NOT NULL REFERENCES commands(command_id), n INTEGER NOT NULL CHECK(n >= 1),
+    at INTEGER NOT NULL, status TEXT NOT NULL CHECK(status IN ('received','owner_claimed','dispatched',
+      'queued_for_boundary','acknowledged','stop_confirmed','artifact_preserved','unsupported','owner_offline','unknown')),
+    code TEXT, evidence_ref TEXT, PRIMARY KEY(command_id,n)
+  ) STRICT;
+  CREATE TABLE session_pins (
+    harness TEXT NOT NULL CHECK(harness IN ('codex','claude-code','antigravity','dsh')),
+    session_id TEXT NOT NULL, holder TEXT NOT NULL,
+    reason TEXT NOT NULL CHECK(reason IN ('parked','dirty_workspace','cleanup_claim','cleaned')),
+    at INTEGER NOT NULL, CHECK((holder='') = (reason IN ('cleanup_claim','cleaned'))),
+    PRIMARY KEY(harness,session_id,holder,reason)
+  ) STRICT;
+  PRAGMA user_version=2;
 `;
 
 const requiredFacts = ['parkedReason', 'capabilities', 'lastVerifiableStep', 'workspace', 'pendingCommands', 'missingEvidence'];
@@ -62,7 +86,7 @@ function scopeFilter(principal, treeId, workerIds) {
 
 const scopedEvents = 'FROM board_events e JOIN workers w ON w.worker_id = e.worker_id AND w.tree_id = e.tree_id';
 
-/** Synchronous Board v1 observation store, backed only by <stateDir>/board.sqlite. */
+/** Synchronous Board observation and command store, backed only by <stateDir>/board.sqlite. */
 export class BoardStore {
   #db;
   #now;
@@ -84,11 +108,15 @@ export class BoardStore {
       // Only a writer takes the migration lock. A WAL reader can open during a write.
       this.#transaction(readOnly ? 'BEGIN' : 'BEGIN IMMEDIATE', () => {
         const { user_version: version } = this.#db.prepare('PRAGMA user_version').get();
-        if (version === 1 || (readOnly && version === 2)) return;
+        if (version === 2 || (readOnly && version === 1)) return;
+        if (!readOnly && version === 1) {
+          this.#db.exec(commandSchema);
+          return;
+        }
         if (!readOnly && version === 0 && !this.#db.prepare(
           "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*' LIMIT 1"
         ).get()) {
-          this.#db.exec(schema);
+          this.#db.exec(observationSchema + commandSchema);
           return;
         }
         fail('BOARD_SCHEMA_UNSUPPORTED', `Unsupported Board schema at user_version=${version}`);
@@ -98,6 +126,12 @@ export class BoardStore {
       if (cause.code === 'BOARD_SCHEMA_UNSUPPORTED' || cause.code === 'BOARD_UNAVAILABLE') throw cause;
       throw Object.assign(new Error('Could not open board.sqlite', { cause }), { code: 'BOARD_UNAVAILABLE' });
     }
+  }
+
+  get db() { return this.#db; }
+
+  writeTransaction(action) {
+    return this.#transaction('BEGIN IMMEDIATE', () => action(this.#db, this.#now()));
   }
 
   #transaction(begin, action) {
@@ -133,6 +167,14 @@ export class BoardStore {
       fail('BOARD_ARGS_INVALID', 'Expected all six Board facts, including a capabilities object');
     }
     this.#transaction('BEGIN IMMEDIATE', () => {
+      // The v1 observation writer projects rev 0 and an empty mailbox on every host event.
+      // Once this attempt has commands, keep its mailbox and its newest revision.
+      const mailbox = this.#db.prepare(`
+        SELECT w.control_rev, json_extract(w.facts,'$.pendingCommands') AS pending FROM workers w
+        WHERE w.worker_id=? AND w.attempt_id=? AND w.control_rev>0 AND EXISTS (
+          SELECT 1 FROM commands c WHERE c.target=w.worker_id AND c.expected_attempt_id=w.attempt_id)
+      `).get(workerId, attemptId);
+      if (mailbox) json = JSON.stringify({ ...stored, pendingCommands: JSON.parse(mailbox.pending) });
       const result = this.#db.prepare(`
         INSERT INTO workers (worker_id, tree_id, root_task, principal, parent_worker_id, owner, harness,
           attempt_id, control_rev, state, as_of, last_host_event_at, facts) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -144,7 +186,7 @@ export class BoardStore {
             ELSE workers.last_host_event_at END
         WHERE workers.tree_id=excluded.tree_id AND workers.principal=excluded.principal
       `).run(workerId, treeId, rootTask, principal, parentWorkerId, owner, harness, attemptId,
-        controlRev, state, asOf, lastHostEventAt, json);
+        Math.max(controlRev, mailbox?.control_rev ?? 0), state, asOf, lastHostEventAt, json);
       if (!result.changes) fail('BOARD_SCOPE_DENIED', 'Worker is already bound to another scope');
     });
   }

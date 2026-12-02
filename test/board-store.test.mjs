@@ -39,7 +39,7 @@ function fixture(t) {
   };
 }
 
-test('initializes the two STRICT v1 tables, indexes and foreign keys in board.sqlite', t => {
+test('initializes the STRICT v2 tables, indexes and foreign keys in board.sqlite', t => {
   const f = fixture(t);
   const store = f.open();
   assert.ok(store instanceof BoardStore);
@@ -47,12 +47,12 @@ test('initializes the two STRICT v1 tables, indexes and foreign keys in board.sq
   store.upsertWorker({ ...worker, workerId: 'child', parentWorkerId: 'root' });
   store.appendEvent(event);
   const db = f.inspect();
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 1);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 2);
   assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
   assert.deepEqual(db.prepare("SELECT name FROM pragma_table_list WHERE strict=1 ORDER BY name").all()
-    .map(r => r.name), ['board_events', 'workers']);
+    .map(r => r.name), ['board_events', 'command_receipts', 'commands', 'session_pins', 'workers']);
   assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL ORDER BY name").all()
-    .map(r => r.name), ['board_events_tree', 'board_events_worker', 'workers_children', 'workers_tree']);
+    .map(r => r.name), ['board_events_tree', 'board_events_worker', 'commands_mailbox', 'workers_children', 'workers_tree']);
   assert.throws(() => store.upsertWorker({ ...worker, parentWorkerId: 'absent' }), /FOREIGN KEY/);
   assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
@@ -165,7 +165,7 @@ test('accepts compatible v2 readers and refuses unknown versions and nonempty v0
   const db = f.inspect();
   db.exec('PRAGMA user_version=2');
   assert.deepEqual(f.open({ readOnly: true }).getWorkerCapabilities({ ...scope, workerId: 'root' }), worker.facts.capabilities);
-  assert.throws(() => f.open(), { code: 'BOARD_SCHEMA_UNSUPPORTED' });
+  assert.deepEqual(f.open().getWorkerCapabilities({ ...scope, workerId: 'root' }), worker.facts.capabilities);
   for (const version of [3, 0]) {
     db.exec(`PRAGMA user_version=${version}`);
     for (const readOnly of [true, false]) assert.throws(() => f.open({ readOnly }), { code: 'BOARD_SCHEMA_UNSUPPORTED' });

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -344,7 +344,37 @@ test('an executable pattern breaks an mtime tie with the greatest path', async (
 
 // --- jobs + server end to end with the fake CLI ------------------------------
 
-const fakeSpawn = (command, args, options) => spawn(process.execPath, [FAKE, ...args], options);
+const fixtureChildren = new Map();
+const fakeSpawn = (command, args, options) => {
+  const child = spawn(process.execPath, [FAKE, ...args], options);
+  fixtureChildren.set(child.pid, child);
+  child.once('exit', () => fixtureChildren.delete(child.pid));
+  return child;
+};
+
+// Test the host permission independently of the lineage implementation. Restricted Windows
+// jobs can own and terminate their children even when CIM process enumeration is denied.
+let restrictedWindows;
+function lacksProcessTableAccess() {
+  if (process.platform !== 'win32') return false;
+  if (restrictedWindows === undefined) {
+    const probe = spawnSync(path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+      ['-NoProfile', '-NonInteractive', '-Command',
+        "try { Get-CimInstance Win32_Process -Filter 'ProcessId=4' -ErrorAction Stop | Out-Null } catch { if ($_.Exception.HResult -eq -2147217405 -or $_.CategoryInfo.Category -eq 'PermissionDenied') { exit 77 }; exit 1 }"],
+      { windowsHide: true, timeout: 10000 });
+    restrictedWindows = probe.status === 77;
+  }
+  return restrictedWindows;
+}
+
+async function stopFixture(pid) {
+  const native = await defaultKillTree(pid);
+  if (native.ok || !lacksProcessTableAccess()) return native;
+  // fake-peer-cli is one process and creates no descendants. The ChildProcess handle
+  // belongs to this fixture. Job completion is still proved by its actual exit.
+  const child = fixtureChildren.get(pid);
+  return child ? { ok: child.kill() } : native;
+}
 
 async function withServer(env, fn, { maxConcurrent = 3, killTree, resolveLineage = null, peers } = {}) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'agent-peer-'));
@@ -363,7 +393,7 @@ async function withServer(env, fn, { maxConcurrent = 3, killTree, resolveLineage
     shutdownGraceMs: 15_000,
     killTree: async (pid) => {
       kills.push(pid);
-      return killTree ? killTree(pid) : defaultKillTree(pid);
+      return killTree ? killTree(pid) : stopFixture(pid);
     },
   });
   const server = createPeerServer({ env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, CLAUDECODE: '1', CODEX_THREAD_ID: 'caller', ...env }, config, jobs, resolveLineage, startSweepTimer: false });
@@ -387,7 +417,7 @@ test('mcp handshake, catalog and strict JSON-RPC envelopes', async () => {
     const init = await server.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
     assert.equal(init.result.serverInfo.name, 'agent-peer');
     const list = await server.handle({ jsonrpc: '2.0', id: 'two', method: 'tools/list' });
-    assert.deepEqual(list.result.tools.map((t) => t.name), ['peer_capabilities', 'peer_ask', 'peer_check', 'peer_result', 'peer_cancel', 'peer_list', 'board_status', 'board_events', 'board_capabilities', 'record_closeout', 'record_list', 'cleanup_run']);
+    assert.deepEqual(list.result.tools.map((t) => t.name), ['peer_capabilities', 'peer_ask', 'peer_check', 'peer_result', 'peer_cancel', 'peer_list', 'board_status', 'board_events', 'board_capabilities', 'board_command', 'board_receipt', 'record_closeout', 'record_list', 'cleanup_run']);
     assert.equal(list.id, 'two');
     assert.equal(await server.handle({ jsonrpc: '2.0', method: 'notifications/initialized' }), null);
     assert.equal((await server.handle({ jsonrpc: '2.0', id: null, method: 'ping' })).error.code, -32600);
@@ -679,7 +709,7 @@ test('an unconfirmed kill is reported and the job stays non-terminal', async () 
     assert.match(cancelled.job.errors.join(' '), /kill was not confirmed/);
     const result = await rpc(server, 'peer_result', { jobId: sleeping.job.jobId });
     assert.equal(result.complete, false);
-    await defaultKillTree(stray);
+    await stopFixture(stray);
     assert.equal((await rpc(server, 'peer_check', { jobId: sleeping.job.jobId, waitMs: 20_000 })).job.status, 'cancelled');
   }, { killTree: async () => ({ ok: false, code: 5 }) });
 });
@@ -707,7 +737,7 @@ test('the concurrency limit holds for simultaneous requests', async () => {
 test('shutdown stops active children and records the real outcome', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'agent-peer-close-'));
   try {
-    const jobs = createPeerJobs({ stateDir: dir, spawnImpl: fakeSpawn, shutdownGraceMs: 15_000 });
+    const jobs = createPeerJobs({ stateDir: dir, spawnImpl: fakeSpawn, killTree: stopFixture, shutdownGraceMs: 15_000 });
     const allocation = jobs.allocate();
     const plan = planPeerCall(rootClaude(), { target: 'codex', mode: 'consult' });
     const started = await jobs.start({
@@ -789,11 +819,18 @@ test('bin/peer-mcp.mjs speaks MCP over real stdio and exits when stdin closes', 
     assert.equal(await exited, 0);
     assert.equal(replies.find((r) => r.id === 1).result.serverInfo.name, 'agent-peer');
     assert.equal(replies.find((r) => r.id === null).error.code, -32700);
-    assert.equal(replies.find((r) => r.id === 2).result.tools.length, 12);
+    assert.equal(replies.find((r) => r.id === 2).result.tools.length, 14);
     const caps = replies.find((r) => r.id === 3).result.structuredContent;
-    assert.equal(caps.self, 'claude-code');
-    assert.equal(caps.isRootController, true);
-    assert.equal(caps.chainSource, 'environment', 'no ledger ancestor for a root controller');
+    if (lacksProcessTableAccess()) {
+      assert.equal(caps.contextError.code, 'PEER_LINEAGE_UNAVAILABLE');
+      assert.equal(caps.self, null);
+      assert.equal(caps.isRootController, null);
+      assert.equal(caps.chainSource, 'unverified');
+    } else {
+      assert.equal(caps.self, 'claude-code');
+      assert.equal(caps.isRootController, true);
+      assert.equal(caps.chainSource, 'environment', 'no ledger ancestor for a root controller');
+    }
     assert.equal(replies.length, 4, 'the notification got no reply');
   } finally {
     await rm(dir, { recursive: true, force: true });

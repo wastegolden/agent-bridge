@@ -815,6 +815,7 @@ export function buildRoundPrompt(packet, task) {
   const unfrozen = project.frozenAt === null
   const lines = [
     `[dsh-long-task supervisor round ${(project.roundsUsed ?? 0) + 1}/${grant.maxRounds}] project ${packet.projectId} task ${task?.id ?? packet.id ?? '(unknown)'} revision ${packet.revision}`,
+    ...(Number.isInteger(project.controlRev ?? task?.controlRev) ? [`controlRev: ${project.controlRev ?? task.controlRev}`] : []),
     `title: ${packet.title}`,
     `objective: ${packet.objective}`,
     `aggregate of the completed wave: ${decision.status}`,

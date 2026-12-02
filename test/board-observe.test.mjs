@@ -279,7 +279,7 @@ test('R5 scopes status, event cursors and capabilities to a verified delegate an
   const events = await delegate.call('board_events');
   assert.deepEqual([...new Set(events.events.map(e => e.workerId))].sort(), visible);
   assert.deepEqual(await delegate.call('board_capabilities', { targetWorkerId: child.jobId }),
-    { observe: true, liveSteps: false });
+    { observe: true, liveSteps: false, resumable: false, supportedActions: ['queued', 'hold', 'wake'] });
   for (const id of [sibling.jobId, foreign.jobId]) {
     for (const name of ['board_status', 'board_events', 'board_capabilities']) {
       await assert.rejects(delegate.call(name, name === 'board_capabilities' ? { targetWorkerId: id } : { workerIds: [id] }),

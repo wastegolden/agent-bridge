@@ -27,11 +27,16 @@
 // (-32602); policy refusals and runtime failures are tool results with isError.
 
 import { randomUUID } from 'node:crypto';
-import { stat } from 'node:fs/promises';
+import { createReadStream, watch } from 'node:fs';
+import { stat, readFile } from 'node:fs/promises';
+import { createInterface as readLines } from 'node:readline';
 import path from 'node:path';
 
 import { BoardObservationIndex, createBoardWriter, observeDshEvents, sampleWorkspace, summarizeDshEvents, workspaceEvidence } from '../board/observe.mjs';
 import { BoardStore } from '../board/store.mjs';
+import { submitCommand, getCommandReceipt } from '../board/commands.mjs';
+import { assertAdmission, buildWakeInvocation, consumeOwnerCommands, createAttemptWriter, dispatchWake,
+  requestParking, routeWakeEvents, settleBoundary } from '../board/wake.mjs';
 import { bridgeEnvValue, bridgeViaHeaders, resolveBridgeCredential } from '../bridge-credentials.mjs';
 import { createBridgeClient, isLocalBridgeUrl } from './bridge-client.mjs';
 import { ENV_KEYS, PEER_MODES, PEER_TARGETS, PeerPolicyError, buildPeerPreamble, formatChain, planPeerCall, readChainContext } from './chain.mjs';
@@ -120,6 +125,13 @@ export function peerTools(limits) {
       tool('board_capabilities', 'Read the capabilities of one visible worker.',
         { targetWorkerId: str('Visible worker ID.', { minLength: 1 }) }, ['targetWorkerId']),
     ].map(spec => ({ ...spec, annotations: { readOnlyHint: true } })),
+    tool('board_command', 'Submit one command to the bound owner mailbox.', {
+      commandId: str('Idempotency key.', { minLength: 1 }), targetWorkerId: str('Logical worker ID.', { minLength: 1 }),
+      expectedControlRev: int('Observed control revision.', { minimum: 0 }), expectedAttemptId: str('Observed attempt ID.', { minLength: 1 }),
+      action: str('Owner action.', { enum: ['queued', 'hold', 'preempt', 'wake'] }), payload: { type: 'object' },
+    }, ['commandId','targetWorkerId','expectedControlRev','expectedAttemptId','action','payload']),
+    { ...tool('board_receipt', 'Read the ordered receipts for a command you issued.',
+      { commandId: str('Command ID.', { minLength: 1 }) }, ['commandId']), annotations: { readOnlyHint: true } },
     tool(
       'record_closeout',
       'Close out ONE root task: write its durable Markdown record from the STORED data (never summarised by a model) and append one index event, so its raw sessions may later be swept. Every listed peer job must be finished and every bridge task settled and acknowledged, otherwise the call is refused and nothing is written. A repeated identical closeout is a no-op.',
@@ -238,12 +250,22 @@ export function createPeerServer({
   const tools = peerTools(limits);
   const stateDir = config?.stateDir;
   const configuredState = typeof stateDir === 'string' && path.isAbsolute(stateDir);
-  let board, boardIndex, boardWriter, boardError;
+  let board, boardIndex, boardWriter, attemptWriter, boardError, mailboxWatcher;
+  const deliveries = new Map();
+  const finalProjections = new Map();
+  const boundaries = new Set();
+  let closing = false;
   function openBoard() {
     if (!configuredState || boardIndex || boardError) return;
     try {
       board = new BoardStore({ stateDir, now });
       boardIndex = new BoardObservationIndex(stateDir);
+      mailboxWatcher = watch(stateDir, { persistent: false }, (_event, file) => {
+        if (!closing && (!file || file === 'board.sqlite-wal' || file === 'board.sqlite')) {
+          try { drainMailbox(); } catch (error) { log({ phase: 'board-mailbox', code: error.code }); }
+        }
+      });
+      mailboxWatcher.on('error', error => log({ phase: 'board-mailbox', code: error.code }));
     } catch (error) {
       boardError = error;
       log({ phase: 'board-open', code: error.code ?? 'BOARD_UNAVAILABLE' });
@@ -310,10 +332,25 @@ export function createPeerServer({
     ? (typeof jobsFactory === 'function' ? jobsFactory : createPeerJobs)({
       stateDir: config.stateDir,
       maxConcurrent: limits.maxConcurrentJobs,
-      onSettled: organizeSettledJob,
+      onSettled: record => {
+        const work = Promise.all([organizeSettledJob(record), finishAttempt(record)]);
+        boundaries.add(work);
+        work.then(() => boundaries.delete(work), () => boundaries.delete(work));
+        return work;
+      },
       onProgress: record => {
         openBoard();
         if (!boardIndex) return;
+        if (record.boardBinding?.owner) {
+          attemptWriter ??= createAttemptWriter(stateDir);
+          const projection = attemptWriter.project(record);
+          if (record.endedAt != null) {
+            finalProjections.set(record.jobId, { binding: record.boardBinding, projection });
+            const clear = () => finalProjections.delete(record.jobId);
+            projection.then(clear, clear);
+          }
+          return projection;
+        }
         boardWriter ??= createBoardWriter(stateDir);
         return boardWriter.project(record);
       },
@@ -388,15 +425,184 @@ export function createPeerServer({
     if (!principal || (boundPrincipal && principal !== boundPrincipal)) {
       throw new PeerPolicyError('BOARD_SCOPE_DENIED', 'Board controller identity is unbound or changed');
     }
+    let parentWorkerId = ancestorJobId;
     let treeId = instanceTask;
     let rootTask = boardRootTask ?? instanceTask;
     if (!context.isRoot) {
-      const binding = boardIndex.delegate.get(principal, ancestorJobId, context.self);
+      const binding = board.db.prepare(`SELECT tree_id AS treeId, root_task AS rootTask, worker_id AS parentWorkerId FROM workers
+        WHERE principal=? AND attempt_id=? AND harness=? AND state IN ('running','parking')
+        AND json_extract(facts,'$.mode')='delegate' AND json_extract(facts,'$.bridgeState')='enabled'`).get(principal, ancestorJobId, context.self);
       if (!binding) throw new PeerPolicyError('BOARD_SCOPE_DENIED', 'Delegate has no active Board binding');
-      ({ treeId, rootTask } = binding);
+      ({ treeId, rootTask, parentWorkerId } = binding);
     }
     boundPrincipal = principal;
-    return { principal, treeId, rootTask, parentWorkerId: ancestorJobId };
+    return { principal, treeId, rootTask, parentWorkerId };
+  }
+
+  async function boardControl(name, args) {
+    const scope = await boardScope();
+    const issuer = JSON.stringify([scope.principal, scope.treeId, scope.parentWorkerId]);
+    if (name === 'board_receipt') return getCommandReceipt(board, { ...scope, commandId: args.commandId, issuer });
+    const submitted = board.writeTransaction((db, at) => {
+      if (scope.parentWorkerId && !db.prepare(`SELECT 1 FROM workers WHERE principal=? AND tree_id=?
+        AND worker_id=? AND parent_worker_id=?`).get(scope.principal, scope.treeId, args.targetWorkerId, scope.parentWorkerId)) {
+        throw new PeerPolicyError('BOARD_SCOPE_DENIED', 'Commands require a directly created child');
+      }
+      return submitCommand({ db, writeTransaction: fn => fn(db, at) },
+        { ...args, ...scope, callerWorkerId: scope.parentWorkerId, issuer });
+    });
+    drainMailbox();
+    return submitted;
+  }
+
+  function wake(input) {
+    const promise = dispatchWake(board, { ...input, owner: instanceTask, deliver });
+    // dispatchWake reserves synchronously. A concurrent no-op must not replace a live delivery.
+    if (!deliveries.has(input.workerId)) {
+      deliveries.set(input.workerId, promise);
+      const clear = () => deliveries.delete(input.workerId);
+      promise.then(clear, clear);
+    }
+    return promise;
+  }
+
+  function drainMailbox() {
+    const requests = consumeOwnerCommands(board, instanceTask);
+    const batches = board.db.prepare(`SELECT worker_id AS workerId FROM workers WHERE owner=? AND state='parked'
+      AND json_array_length(facts,'$.wakeEvents')>0`).all(instanceTask);
+    dispatchOwnerRequests([...requests, ...batches]);
+  }
+
+  function dispatchOwnerRequests(requests) {
+    for (const input of requests) {
+      if (input.pause) {
+        const work = dshBoundary(input);
+        boundaries.add(work);
+        work.then(() => boundaries.delete(work), error => {
+          boundaries.delete(work);
+          log({ phase: 'board-pause', code: error.code });
+        });
+      } else void wake(input).catch(error => log({ phase: 'board-wake', code: error.code }));
+    }
+  }
+
+  // A real host boundary notification can finish a draining pause without polling or a model turn.
+  async function dshBoundary({ workerId, commandId, pause = false }) {
+    const scope = await boardScope();
+    const row = board.db.prepare(`SELECT attempt_id,control_rev,facts FROM workers
+      WHERE owner=? AND principal=? AND tree_id=? AND worker_id=? AND harness='dsh' AND state='parking'`)
+      .get(instanceTask, scope.principal, scope.treeId, workerId);
+    if (!row) throw new PeerPolicyError('BOARD_SCOPE_DENIED', 'Missing DSH owner binding');
+    const facts = JSON.parse(row.facts);
+    const { taskId } = facts.resumePoint;
+    if (!taskId || facts.taskId !== taskId) throw new PeerPolicyError('BOARD_SCOPE_DENIED', 'Missing DSH task binding');
+    let { task } = await dshCall('bridge_check', { taskId, waitMs: 0 });
+    if (task?.id !== taskId || task.submittedBy !== scope.principal || task.attemptId !== row.attempt_id) {
+      throw new PeerPolicyError('STALE_ATTEMPT', 'DSH task boundary changed');
+    }
+    if (pause) {
+      const request = buildWakeInvocation({ harness: 'dsh', resumePoint: { taskId, route: 'pause' },
+        packet: { controlRev: row.control_rev, deliveryId: commandId } });
+      try {
+        task = await dshCall(request.tool, request.args);
+        if (!task.pause?.accepted || task.id !== taskId || task.submittedBy !== scope.principal) {
+          throw new PeerPolicyError('WAKE_UNCONFIRMED', 'DSH pause was not confirmed');
+        }
+      } catch (error) {
+        settleBoundary(board, { workerId, attemptId: row.attempt_id, completed: false });
+        throw error;
+      }
+    }
+    if (task.attemptId !== row.attempt_id || !task.sessionId || task.sessionId !== facts.sessionId ||
+        task.stopConfirmed !== true || task.activeJobs !== 0 || task.dispatchPending === true ||
+        (facts.parkedReason === 'hold' && task.project?.status !== 'paused')) return false;
+    return settleBoundary(board, { workerId, attemptId: task.attemptId });
+  }
+
+  async function finishAttempt(record) {
+    const binding = record.boardBinding;
+    if (!binding || binding.owner !== instanceTask || !board) return;
+    const workerId = binding.workerId;
+    await deliveries.get(workerId);
+    // The settle callback runs after the log streams have closed. Verify the original init
+    // frame even when a fast CLI emitted init and result within one progress sample.
+    if (record.target === 'antigravity' && record.status === 'completed') {
+      const stream = createReadStream(path.join(stateDir, 'jobs', record.jobId, 'stdout.log'));
+      const lines = readLines({ input: stream, crlfDelay: Infinity });
+      try {
+        for await (const line of lines) {
+          let frame;
+          try { frame = JSON.parse(line); } catch { continue; }
+          if (frame.event !== 'init') continue;
+          const id = frame.conversation_id ?? frame.init?.conversation_id;
+          if (typeof id === 'string' && SESSION_ID_RE.test(id)) board.db.prepare(`UPDATE workers
+            SET facts=json_set(facts,'$.resumePoint.initSessionId',?) WHERE worker_id=? AND attempt_id=?`)
+            .run(id, workerId, record.jobId);
+          break;
+        }
+      } finally { lines.close(); stream.destroy(); }
+    }
+    // Committed commands either join this boundary or see its new state on submission.
+    const { queued, requests } = board.writeTransaction((db, at) => {
+      const tx = { db, writeTransaction: fn => fn(db, at) };
+      const requests = consumeOwnerCommands(tx, instanceTask);
+      const queued = settleBoundary(tx, { workerId, attemptId: record.jobId, completed: record.status === 'completed',
+        stopped: record.exitCode != null || record.signal != null });
+      return { queued, requests };
+    });
+    dispatchOwnerRequests(requests);
+    if (queued && !closing) await wake({ workerId, boundary: true });
+  }
+
+  async function deliver({ workerId, harness, resumePoint, packet, previous }) {
+    const scope = await boardScope();
+    const row = board.db.prepare('SELECT * FROM workers WHERE principal=? AND tree_id=? AND worker_id=? AND owner=?')
+      .get(scope.principal, scope.treeId, workerId, instanceTask);
+    if (!row) throw new PeerPolicyError('BOARD_SCOPE_DENIED', 'Worker is outside owner scope');
+    assertAdmission(board, row.parent_worker_id);
+    if (harness === 'dsh') {
+      const { tool, args } = buildWakeInvocation({ harness, resumePoint, packet });
+      const { task } = await dshCall('bridge_check', { taskId: args.taskId, waitMs: 0 });
+      if (JSON.parse(row.facts).taskId !== args.taskId || task?.id !== args.taskId ||
+          task.submittedBy !== scope.principal || task.attemptId !== previous || task.sessionId !== resumePoint.sessionId) {
+        throw new PeerPolicyError('STALE_ATTEMPT', 'DSH task no longer matches its parked binding');
+      }
+      const result = await dshCall(tool, args);
+      if ((tool === 'bridge_resume' && !result.resume?.accepted) ||
+          result.id !== args.taskId || result.submittedBy !== scope.principal) {
+        throw new PeerPolicyError('WAKE_UNCONFIRMED', 'DSH did not confirm the command');
+      }
+      return { attemptId: result.attemptId };
+    }
+    const { context } = await resolveContext();
+    const previousJob = await jobManager.wait(previous, 0);
+    if (previousJob?.boardBinding?.workerId !== workerId || previousJob.status !== 'completed') {
+      throw new PeerPolicyError('WAKE_UNCONFIRMED', 'Previous turn lacks a confirmed boundary');
+    }
+    const plan = planPeerCall(context, { target: harness, mode: previousJob.mode, rootTask: previousJob.rootTask });
+    const allocation = jobManager.allocate();
+    const built = buildWakeInvocation({ harness, resumePoint, packet, lastMessageFile: allocation.lastMessageFile, peer: config.peers[harness] });
+    let credential = null;
+    if (previousJob.bridge?.state === 'enabled') {
+      credential = await resolvedBridgeClient.prepareDelegateCredential();
+      if (credential?.principal?.id !== scope.principal) throw new PeerPolicyError('BOARD_SCOPE_DENIED', 'Delegate identity changed');
+    }
+    const childEnv = childEnvironment(env, plan.childEnv, { mode: previousJob.mode, bridgeCredential: credential });
+    if (credential && config.bridge) childEnv.DSH_BRIDGE_URL = config.bridge.url;
+    let prompt = built.prompt;
+    if (!built.sessionId && !resumePoint.taskPacket) {
+      const original = await readFile(path.join(stateDir, 'jobs', workerId, 'prompt.txt'), 'utf8');
+      prompt = original + '\n\n' + prompt;
+    } else prompt = buildPeerPreamble(plan) + '\n\n' + prompt;
+    const timeoutMs = resumePoint.deadlineAt - now();
+    if (timeoutMs <= 0) throw new PeerPolicyError('WAKE_BUDGET_EXHAUSTED', 'Original deadline expired');
+    assertAdmission(board, row.parent_worker_id);
+    const job = await jobManager.start({ ...allocation, plan, invocation: built.invocation, prompt, env: childEnv,
+      boardBinding: { ...previousJob.boardBinding, previous }, workspace: previousJob.workspace,
+      bridge: previousJob.bridge, cwd: built.invocation.cwd, sessionIdRequested: built.sessionId,
+      timeoutMs, title: previousJob.title });
+    if (!job.pid || !['running','completed'].includes(job.status)) throw new PeerPolicyError('WAKE_UNCONFIRMED', 'Peer launch unconfirmed');
+    return { attemptId: job.jobId };
   }
 
   async function readBoard(name, args) {
@@ -412,6 +618,9 @@ export function createPeerServer({
     }
     if (name === 'board_capabilities') return board.getWorkerCapabilities({ ...scope, workerId: args.targetWorkerId });
     if (name === 'board_events') return board.getEvents({ ...scope, ...args, workerIds: selected });
+    await Promise.all([...finalProjections.values()].filter(({ binding }) =>
+      binding.treeId === scope.treeId && binding.principal === scope.principal &&
+      (!selected || selected.includes(binding.workerId))).map(entry => entry.projection));
     const snapshot = board.getSnapshot({ ...scope, workerIds: selected });
     await Promise.all(snapshot.workers.map(async worker => {
       const facts = worker.facts;
@@ -459,6 +668,22 @@ export function createPeerServer({
     return snapshot;
   }
 
+  async function dshCall(name, args) {
+    if (!isLocalBridgeUrl(config?.bridge?.url)) throw new PeerPolicyError('BOARD_UNAVAILABLE', 'DSH endpoint is unavailable');
+    const { effectiveEnv } = await resolveContext();
+    const credential = await resolveBridgeCredential({ env: effectiveEnv, credentialFile: config.bridge.credentialFile });
+    if (!credential) throw new PeerPolicyError('BOARD_SCOPE_DENIED', 'DSH credential is unavailable');
+    const response = await fetchImpl(config.bridge.url, { method: 'POST', redirect: 'error',
+      signal: AbortSignal.timeout(3000), headers: { 'Content-Type': 'application/json',
+        Authorization: `Bearer ${credential}`, ...bridgeViaHeaders(effectiveEnv) },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
+        name, arguments: args } }) });
+    if (!response.ok) throw new PeerPolicyError('BOARD_UNAVAILABLE', 'DSH observation is unavailable');
+    const reply = (await response.json()).result;
+    if (reply?.isError || !reply?.structuredContent) throw new PeerPolicyError('BOARD_UNAVAILABLE', 'DSH request failed');
+    return reply.structuredContent;
+  }
+
   async function dshPage(taskId, principal, after) {
     let owner, rows;
     if (taskStore) {
@@ -466,17 +691,7 @@ export function createPeerServer({
     } else {
       // The stdio peer lives outside DSH. Its loopback bridge_check with zero
       // wait reads the host's TaskStore.events(taskId, {after,limit}) directly.
-      if (!isLocalBridgeUrl(config?.bridge?.url)) throw new PeerPolicyError('BOARD_UNAVAILABLE', 'DSH endpoint is unavailable');
-      const { effectiveEnv } = await resolveContext();
-      const credential = await resolveBridgeCredential({ env: effectiveEnv, credentialFile: config.bridge.credentialFile });
-      if (!credential) throw new PeerPolicyError('BOARD_SCOPE_DENIED', 'DSH credential is unavailable');
-      const response = await fetchImpl(config.bridge.url, { method: 'POST', redirect: 'error',
-        signal: AbortSignal.timeout(3000), headers: { 'Content-Type': 'application/json',
-          Authorization: `Bearer ${credential}`, ...bridgeViaHeaders(effectiveEnv) },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
-          name: 'bridge_check', arguments: { taskId, after, limit: 100, waitMs: 0 } } }) });
-      if (!response.ok) throw new PeerPolicyError('BOARD_UNAVAILABLE', 'DSH observation is unavailable');
-      const value = (await response.json()).result?.structuredContent;
+      const value = await dshCall('bridge_check', { taskId, after, limit: 100, waitMs: 0 });
       if (value?.task?.id !== taskId || !Array.isArray(value.events)) throw new PeerPolicyError('BOARD_UNAVAILABLE', 'DSH event page is unavailable');
       owner = value.task.submittedBy;
       rows = value.events;
@@ -546,6 +761,7 @@ export function createPeerServer({
     // Policy first: a refused call must not depend on whether the peer is installed.
     const plan = planPeerCall(context, { target: args.target, mode: args.mode, rootTask });
     const peer = config.peers[args.target];
+    let priorWorkerId = null;
     if (!peer || peer.enabled !== true) throw new PeerPolicyError('PEER_NOT_CONFIGURED', `peer "${args.target}" is not configured or disabled on this host`, { field: 'target' });
     if (!path.isAbsolute(args.cwd)) throw new PeerPolicyError('PEER_ARGS_INVALID', 'cwd must be an absolute path', { field: 'cwd' });
     if (args.sessionId !== undefined) {
@@ -569,6 +785,14 @@ export function createPeerServer({
       }
       if (typeof prior.cwd === 'string' && !samePath(prior.cwd, args.cwd)) {
         throw new PeerPolicyError('PEER_ARGS_INVALID', `a continued session keeps its working directory ${prior.cwd}`, { field: 'cwd' });
+      }
+      priorWorkerId = prior.boardBinding?.workerId ?? prior.jobId;
+      if (prior.boardBinding?.owner) {
+        const scope = await boardScope();
+        if (scope.principal !== prior.boardBinding.principal || scope.treeId !== prior.boardBinding.treeId ||
+            (scope.parentWorkerId && scope.parentWorkerId !== prior.boardBinding.parentWorkerId)) {
+          throw new PeerPolicyError('BOARD_SCOPE_DENIED', 'Session is outside the caller’s Board scope');
+        }
       }
     }
     let info;
@@ -605,8 +829,20 @@ export function createPeerServer({
       try {
         boardBinding = await boardScope(bridgeCredential?.principal?.id);
         if (context.isRoot) boardBinding.rootTask = boardRootTask ??= rootTask;
+        Object.assign(boardBinding, { owner: instanceTask, workerId: allocation.jobId,
+          resumePoint: { cwd: invocation.cwd, mode: args.mode, addDirs: args.addDirs ?? [], model: invocation.model,
+            reasoningEffort: invocation.reasoningEffort, webSearch: args.webSearch ?? null,
+            deadlineAt: now() + (args.timeoutMs ?? limits.timeoutMs) } });
         workspace = await sampleWorkspace(invocation.cwd);
-      } catch (error) { log({ phase: 'board-binding', code: error.code ?? 'BOARD_UNAVAILABLE' }); }
+      } catch (error) {
+        const { ancestorJobId } = await resolveContext();
+        if (ancestorJobId && board?.db.prepare('SELECT 1 FROM workers WHERE attempt_id=?').get(ancestorJobId)) throw error;
+        log({ phase: 'board-binding', code: error.code ?? 'BOARD_UNAVAILABLE' });
+      }
+    }
+    if (board) {
+      assertAdmission(board, boardBinding?.parentWorkerId);
+      assertAdmission(board, priorWorkerId);
     }
     const job = await jobManager.start({
       jobId: allocation.jobId,
@@ -657,6 +893,7 @@ export function createPeerServer({
       bridge: resolvedBridgeClient ?? NO_BRIDGE,
       stateDir: config.stateDir,
       recordsConfig: config.records,
+      resolveBoardScope: boardScope,
       now,
     });
   }
@@ -788,6 +1025,9 @@ export function createPeerServer({
       case 'board_events':
       case 'board_capabilities':
         return readBoard(name, args);
+      case 'board_command':
+      case 'board_receipt':
+        return boardControl(name, args);
       case 'peer_ask':
         return { job: await ask(args) };
       case 'peer_check':
@@ -846,7 +1086,8 @@ export function createPeerServer({
       } catch (error) {
         if (error instanceof ProtocolError) return { jsonrpc: '2.0', id, error: { code: error.rpcCode, message: error.message, data: error.data } };
         const detail = isPlainObject(error?.detail) && typeof error.detail.field === 'string' ? { field: error.detail.field } : undefined;
-        const body = { code: error?.code ?? 'INTERNAL', message: String(error?.message ?? error), ...(detail ? { details: detail } : {}) };
+        const body = { code: error?.code ?? 'INTERNAL', message: String(error?.message ?? error),
+          ...(Number.isInteger(error.status) ? { status: error.status } : {}), ...(detail ? { details: detail } : {}) };
         return { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: JSON.stringify(body) }] } };
       }
     }
@@ -885,9 +1126,28 @@ export function createPeerServer({
     capabilities,
     attach,
     tools,
+    // Trusted host signals. These are deliberately outside the model-facing MCP catalog.
+    async parkAtBoundary(input) {
+      const scope = await boardScope();
+      if (scope.parentWorkerId || !board.db.prepare('SELECT 1 FROM workers WHERE worker_id=? AND tree_id=? AND principal=?')
+        .get(input.workerId, scope.treeId, scope.principal)) throw new PeerPolicyError('BOARD_SCOPE_DENIED', 'Root boundary required');
+      return requestParking(board, input);
+    },
+    async wakeOnEvents({ workerId, events }) {
+      const scope = await boardScope();
+      if (scope.parentWorkerId) throw new PeerPolicyError('BOARD_SCOPE_DENIED', 'Root dependency evidence required');
+      const owner = routeWakeEvents(board, { ...scope, workerId, events });
+      if (owner === null) return false;
+      return owner === instanceTask ? wake({ workerId }) : true;
+    },
+    confirmDshBoundary: workerId => dshBoundary({ workerId }),
     close: async () => {
+      closing = true;
+      mailboxWatcher?.close();
       stopSweepTimers();
       await jobManager?.close();
+      await Promise.allSettled([...deliveries.values(), ...boundaries]);
+      await attemptWriter?.close();
       await boardWriter?.close();
       boardIndex?.close();
       board?.close();

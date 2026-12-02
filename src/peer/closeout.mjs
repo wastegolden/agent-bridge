@@ -27,6 +27,7 @@
 // the old unpinned read and the exact old record identity.
 
 import { createHash } from 'node:crypto';
+import { statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -186,6 +187,7 @@ export async function closeoutRootTask({
   recordsConfig = { dirName: '.agent-bridge/records', retainDays: 3, disputedRetainDays: 30 },
   now = Date.now,
   readFileImpl = readFile,
+  resolveBoardScope = null,
 } = {}) {
   const parsed = validateInput(input);
   const task = requireNonBlankString(rootTask, 'rootTask');
@@ -207,6 +209,11 @@ export async function closeoutRootTask({
   // requires rootTask, so every candidate is read through wait(jobId, 0).
   const selectedJobIds = [];
   const jobRecords = new Map();
+  const boardActive = Boolean(statSync(path.join(stateDir, 'board.sqlite'), { throwIfNoEntry: false }));
+  const scope = boardActive && (!parsed.peerJobIdsGiven || parsed.peerJobIds.length)
+    ? await resolveBoardScope?.() : null;
+  const inScope = record => !boardActive || Boolean(scope?.principal && scope.treeId &&
+    record?.boardBinding?.principal === scope.principal && record.boardBinding.treeId === scope.treeId);
   if (parsed.peerJobIdsGiven) {
     selectedJobIds.push(...parsed.peerJobIds);
   } else {
@@ -216,7 +223,7 @@ export async function closeoutRootTask({
       if (jobId === null) continue;
       const record = await jobs.wait(jobId, 0);
       jobRecords.set(jobId, record);
-      if (isObject(record) && record.rootTask === task) selectedJobIds.push(jobId);
+      if (isObject(record) && record.rootTask === task && inScope(record)) selectedJobIds.push(jobId);
     }
   }
   if (selectedJobIds.length === 0 && parsed.bridgeTaskIds.length === 0) {
@@ -228,6 +235,7 @@ export async function closeoutRootTask({
     const record = jobRecords.get(jobId) ?? await jobs.wait(jobId, 0);
     jobRecords.set(jobId, record);
     if (!isObject(record)) throw notReady(`peer job ${jobId} could not be read`, 'peerJobIds');
+    if (!inScope(record)) throw new PeerPolicyError('BOARD_SCOPE_DENIED', 'Peer job outside the bound Board scope');
     if (!TERMINAL_JOB_STATES.includes(record.status)) {
       throw notReady(`peer job ${jobId} is ${record.status ?? 'unknown'}; it must finish before the closeout`, 'peerJobIds');
     }
