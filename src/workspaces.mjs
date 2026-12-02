@@ -257,6 +257,7 @@ async function runProcess(mgr, { command, args, cwd, env, timeoutMs, maxBytes })
     });
     const outcome = await new Promise((resolve, reject) => {
       let timedOut = false;
+      let spawnError;
       const timer = setTimeout(() => {
         timedOut = true;
         try {
@@ -265,13 +266,13 @@ async function runProcess(mgr, { command, args, cwd, env, timeoutMs, maxBytes })
           /* the child is already gone */
         }
       }, timeoutMs);
-      child.once('error', (error) => {
-        clearTimeout(timer);
-        reject(Object.assign(error, { spawnFailed: true, timedOut }));
-      });
+      // A failed kill can also emit 'error' for a process that is still alive.
+      // Only close proves it is safe to release this Git operation's pin.
+      child.on('error', (error) => { if (child.pid == null) spawnError = error; });
       child.once('close', (code, signal) => {
         clearTimeout(timer);
-        resolve({ code, signal, timedOut });
+        if (spawnError) reject(Object.assign(spawnError, { spawnFailed: true, timedOut }));
+        else resolve({ code, signal, timedOut });
       });
     });
     const stdout = await readBounded(outFile, maxBytes);
@@ -310,6 +311,12 @@ function gitEnvironment() {
     GIT_EDITOR: 'true',
     GIT_SEQUENCE_EDITOR: 'true'
   };
+}
+
+async function gitMutation(mgr, taskId, operation, roots, args, options) {
+  const release = mgr.beforeMutation?.(taskId, operation, operation === 'integrate' ? options.cwd : undefined, roots);
+  try { return await gitRaw(mgr, args, options); }
+  finally { if (typeof release === 'function') release(); }
 }
 
 /**
@@ -1120,7 +1127,7 @@ WorkspaceManager.prototype.create = async function create(input) {
       };
     } catch (error) {
       if (created) {
-        const removed = await gitRaw(mgr, ['worktree', 'remove', workspacePath], {
+        const removed = await gitMutation(mgr, request.taskId, 'cleanup', [workspacePath], ['worktree', 'remove', workspacePath], {
           cwd: repository.top,
           guardPaths: guards
         });
@@ -1315,8 +1322,7 @@ WorkspaceManager.prototype.integrate = async function integrate(workspace, input
     }
 
     // --- fast-forward-only merge of the exact reviewed commit ---
-    mgr.beforeMutation?.(owned.record.taskId, 'integrate', target.top);
-    const merge = await gitRaw(mgr, ['merge', '--ff-only', '--no-edit', review.head], {
+    const merge = await gitMutation(mgr, owned.record.taskId, 'integrate', [owned.path, target.top], ['merge', '--ff-only', '--no-edit', review.head], {
       cwd: target.top,
       guardPaths: [target.top, target.common, owned.path]
     });
@@ -1500,8 +1506,7 @@ WorkspaceManager.prototype.refresh = async function refresh(workspace, input) {
     let rebased = false;
     if (!alreadyBased) {
       await assertRebaseIdentityAvailable(mgr, owned.path, [owned.path, owned.record.gitCommonDir, target.top]);
-      mgr.beforeMutation?.(owned.record.taskId, 'refresh');
-      const rebase = await gitRaw(mgr, ['rebase', expectedTargetHead], {
+      const rebase = await gitMutation(mgr, owned.record.taskId, 'refresh', [owned.path], ['rebase', expectedTargetHead], {
         cwd: owned.path,
         guardPaths: [owned.path, owned.record.gitCommonDir, target.top]
       });
@@ -1653,8 +1658,7 @@ WorkspaceManager.prototype.remove = async function remove(workspace, input) {
 
     // Plain, unforced native removal only: any git failure is reported and the workspace
     // is left untouched. No forced fallback, no recursive filesystem deletion.
-    mgr.beforeMutation?.(owned.record.taskId, 'cleanup');
-    const removed = await gitRaw(mgr, ['worktree', 'remove', owned.path], {
+    const removed = await gitMutation(mgr, owned.record.taskId, 'cleanup', [owned.path], ['worktree', 'remove', owned.path], {
       cwd: owned.record.repository,
       guardPaths: [owned.record.repository, owned.record.gitCommonDir, owned.path]
     });

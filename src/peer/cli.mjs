@@ -298,7 +298,7 @@ export function buildInvocation(request, peer) {
       const mcpConfig = { mcpServers: {
         'plugin_agent-bridge_dsh_project': {
           command: process.execPath,
-          args: [fileURLToPath(new URL('../../bin/bridge.mjs', import.meta.url))],
+          args: [fileURLToPath(new URL('../../bin/bridge.mjs', import.meta.url)), '--sibling-bound'],
         },
         'plugin_agent-bridge_agent_peer': {
           command: process.execPath,
@@ -429,7 +429,9 @@ export function createCodexOutputParser() {
     else if (event.type === 'turn.failed' || event.type === 'error') {
       const message = event.error?.message ?? event.message ?? JSON.stringify(event).slice(0, 500);
       result.errors.push(String(message).slice(0, 2000));
+      return 'failure';
     }
+    if (event.type === 'turn.completed') return 'success';
   }
   function finish(lastMessageText) {
     if (typeof lastMessageText === 'string' && lastMessageText.trim() !== '') result.finalMessage = lastMessageText;
@@ -497,9 +499,12 @@ export function createAntigravityOutputParser() {
       } else if (status !== '' && status !== 'SUCCESS') {
         result.errors.push(`antigravity ended with status ${status}`.slice(0, 2000));
       }
+      if (result.errors.length) return 'failure';
+      if (status === 'SUCCESS') return 'success';
     } else if (event.event === 'error') {
       const message = event.error?.message ?? event.error ?? event.message ?? JSON.stringify(event).slice(0, 500);
       result.errors.push(String(message).slice(0, 2000));
+      return 'failure';
     }
   }
   function finish() {

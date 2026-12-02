@@ -2,7 +2,7 @@
   "mcpServers": {
     "dsh_project": {
       "command": "node",
-      "args": ["./bin/bridge.mjs"],
+      "args": ["./bin/bridge.mjs", "--sibling-bound"],
       "tool_timeout_sec": 75,
       "default_tools_approval_mode": "approve",
       "env_vars": [

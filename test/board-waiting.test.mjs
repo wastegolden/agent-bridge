@@ -8,11 +8,12 @@ import { PassThrough, Writable } from 'node:stream';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { BoardStore } from '../src/board/store.mjs';
-import { acquireSessionPin, releaseSessionPin } from '../src/board/commands.mjs';
+import { acquireSessionPin, finishSessionCleanup, releaseSessionPin, tryClaimSessionCleanup } from '../src/board/commands.mjs';
 import { buildWakeInvocation, dispatchWake } from '../src/board/wake.mjs';
 import { normalizePeerConfig } from '../src/peer/config.mjs';
 import { createPeerJobs } from '../src/peer/jobs.mjs';
 import { applyLineage } from '../src/peer/lineage.mjs';
+import { appendIndexEvent } from '../src/peer/records.mjs';
 import { createPeerServer } from '../src/peer/server.mjs';
 import { sweepRecords } from '../src/peer/sweeper.mjs';
 import { makeTestDir } from './helpers/test-root.mjs';
@@ -97,6 +98,53 @@ function fixture(t, { realClaude = false, limits, adapter, initialize = true } =
 const cmd = (srv, id, w, action, payload = {}) => srv.call('board_command', { commandId: id,
   targetWorkerId: w.worker_id, expectedAttemptId: w.attempt_id, expectedControlRev: w.control_rev, action, payload });
 const statuses = async (srv, id) => (await srv.call('board_receipt', { commandId: id })).receipts.map(r => r.status);
+
+for (const disabled of [false, true]) {
+  test('explicit peer continuation and cleanup compete for the raw session (Board disabled=' + disabled + ')', async t => {
+    const f = fixture(t), root = f.server('codex', null, disabled ? { DSH_BRIDGE_DISABLED: '1' } : {});
+    const original = await f.ask(root);
+    f.finish(f.children[0]);
+    await root.call('peer_check', { jobId: original.jobId, waitMs: 5000 });
+    const target = { harness: 'claude-code', sessionId };
+    const resume = () => f.ask(root, 'claude-code', 'delegate', { sessionId });
+    assert.equal(tryClaimSessionCleanup(f.store, target).claimed, true);
+    await assert.rejects(resume(), { code: 'SESSION_CLEANUP_CLAIMED' });
+    assert.equal(f.children.length, 1);
+    finishSessionCleanup(f.store, { ...target, cleaned: false });
+    const next = await resume();
+    assert.deepEqual(tryClaimSessionCleanup(f.store, target), { claimed: false, reasons: ['active_attempt'] });
+    f.finish(f.children[1]);
+    await root.call('peer_check', { jobId: next.jobId, waitMs: 5000 });
+    assert.equal(tryClaimSessionCleanup(f.store, target).claimed, true);
+  });
+}
+
+test('the first cleanup on a peer-only ledger excludes continuation before raw deletion', async t => {
+  const f = fixture(t, { initialize: false }), root = f.server('codex', null, { DSH_BRIDGE_DISABLED: '1' });
+  const original = await f.ask(root);
+  f.finish(f.children[0]);
+  await root.call('peer_check', { jobId: original.jobId, waitMs: 5000 });
+  const dir = path.join(f.claudeProjectsDir, 'demo');
+  await mkdir(dir, { recursive:true });
+  const raw = path.join(dir, sessionId + '.jsonl'), record = path.join(f.cwd, 'record.md');
+  await writeFile(raw, '{}');
+  await writeFile(record, 'collected');
+  await appendIndexEvent(f.stateDir, { kind:'record', recordId:'first-cleanup', rootTask:'task', title:'Captured',
+    projectRoot:f.cwd, path:record, sha256:'fixture', outcome:'accepted', eligibleAt:0, closedAt:0,
+    sessions:[{ harness:'claude-code', id:sessionId, source:original.jobId }] });
+  assert.equal(existsSync(path.join(f.stateDir, 'board.sqlite')), false);
+  let refused = false;
+  const sweep = await sweepRecords({ stateDir:f.stateDir, dryRun:false, claudeProjectsDir:f.claudeProjectsDir,
+    fsImpl:{ rm:async file => {
+      assert.equal(file, raw);
+      await assert.rejects(f.ask(root, 'claude-code', 'delegate', { sessionId }), { code:'SESSION_CLEANUP_CLAIMED' });
+      refused = true;
+      await rm(file);
+    } } });
+  assert.equal(refused, true);
+  assert.equal(sweep.actions[0].state, 'deleted');
+  assert.equal(f.children.length, 1);
+});
 
 test('observation leaves an absent Board absent and disabled admission reads v1 under a writer lock', async t => {
   const f = fixture(t, { initialize: false });
@@ -200,30 +248,39 @@ test('Antigravity resumes the first verified init after skipping an oversized fr
   await until(() => f.row(job.jobId), r => r.state === 'parked');
   const result = JSON.parse(await readFile(path.join(f.stateDir, 'jobs', job.jobId, 'result.json'), 'utf8'));
   assert.equal(result.eventCounts.init, 2);
+  assert.deepEqual(result.missingEvidence, ['oversizedOutputFrame']);
+  assert.ok(f.row(job.jobId).facts.missingEvidence.includes('oversizedOutputFrame'));
   await cmd(root, 'resume-agy', f.row(job.jobId), 'wake');
   await until(() => statuses(root, 'resume-agy'), s => s.at(-1) === 'acknowledged');
   const args = f.children[1].args;
   assert.equal(args[args.indexOf('--conversation') + 1], 'first-verified');
 });
 
-test('Codex skips an oversized failure frame and parses the following unterminated result', async t => {
-  const f = fixture(t), root = f.server('claude-code'), job = await f.ask(root, 'codex', 'review');
-  const child = f.children[0];
-  await oversizedFrame(child.stdout, '{"type":"turn.failed","message":"');
-  child.ended = true;
-  const ended = once(child.stdout, 'end');
-  child.stdout.end('{"type":"thread.started","thread_id":"after-too-large"}\n' +
-    '{"type":"item.completed","item":{"type":"agent_message","text":"完成"}}');
-  await ended;
-  child.stderr.end();
-  child.emit('close', 0, null);
-  await root.call('peer_check', { jobId: job.jobId, waitMs: 5000 });
-  const result = await root.call('peer_result', { jobId: job.jobId });
-  assert.equal(result.job.status, 'completed');
-  assert.equal(result.job.sessionId, 'after-too-large');
-  assert.equal(result.finalMessage, '完成');
-  assert.ok(result.job.stdoutBytes > 16 * 1024 * 1024);
-});
+for (const terminalSuccess of [false, true]) {
+  test(`Codex preserves oversized frame evidence with terminal success ${terminalSuccess}`, async t => {
+    const f = fixture(t), root = f.server('claude-code'), job = await f.ask(root, 'codex', 'review');
+    const child = f.children[0];
+    await oversizedFrame(child.stdout, '{"type":"turn.failed","message":"');
+    child.ended = true;
+    const ended = once(child.stdout, 'end');
+    child.stdout.end('{"type":"thread.started","thread_id":"after-too-large"}\n' +
+      '{"type":"item.completed","item":{"type":"agent_message","text":"完成"}}' +
+      (terminalSuccess ? '\n{"type":"turn.completed","usage":{}}' : ''));
+    await ended;
+    child.stderr.end();
+    child.emit('close', 0, null);
+    await root.call('peer_check', { jobId: job.jobId, waitMs: 5000 });
+    const result = await root.call('peer_result', { jobId: job.jobId });
+    assert.equal(result.job.status, terminalSuccess ? 'completed' : 'failed');
+    assert.equal(result.outcomeUnknown, !terminalSuccess);
+    assert.deepEqual(result.job.missingEvidence, terminalSuccess
+      ? ['oversizedOutputFrame'] : ['oversizedOutputFrame', 'terminalOutcome']);
+    assert.ok(f.row(job.jobId).facts.missingEvidence.includes('oversizedOutputFrame'));
+    assert.equal(result.job.sessionId, 'after-too-large');
+    assert.equal(result.finalMessage, '完成');
+    assert.ok(result.job.stdoutBytes > 16 * 1024 * 1024);
+  });
+}
 
 test('queued instructions start a new headless turn at the boundary; hold parks and blocks admissions', async t => {
   const f = fixture(t), root = f.server(), job = await f.ask(root);

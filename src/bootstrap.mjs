@@ -3,7 +3,7 @@ import { TaskStore } from './store.mjs';
 import { BridgeService } from './service.mjs';
 import { DshAdapter } from './dsh-adapter.mjs';
 import { WorkspaceManager } from './workspaces.mjs';
-import { assertTaskWorkspaceAvailable } from './board/preempt.mjs';
+import { claimGitWorkspaces } from './board/preempt.mjs';
 import { createMcpHandler } from './mcp.mjs';
 import { loadControllerRegistry, isAbsoluteLocalPath } from './controller-auth.mjs';
 import { fail } from './contracts.mjs';
@@ -81,13 +81,14 @@ export async function mountBridge(ctx,config={}){
  adapter=new DshAdapter(ctx,{...config,ownerId,supervisor,projects,supervisorProjects:projectConfig,commandJobs:commandProfiles??undefined});
  const boardStateDir=config.boardStateDir??root;
  const workspaces=new WorkspaceManager({root:path.join(root,'workspaces'),git:config.gitExecutable??'git',
-  beforeMutation:(id,operation,target)=>assertTaskWorkspaceAvailable(boardStateDir,store.get(id),operation,target)});
+  beforeMutation:(id,operation,_target,roots)=>claimGitWorkspaces(boardStateDir,store.get(id),operation,roots)});
  service=new BridgeService({store,adapter,workspaces,boardStateDir,profiles:config.profiles??policy.profiles,skills:config.skills??policy.skills,maxConcurrent,routeLimits:config.routeLimits??{},defaults:config.defaultModel,retention:config.retention,supervisor,projects});
  projects.attach({service,workspaces,supervisor});
  // The controller need not poll the same process, so the producer status is exposed
  // for capability reporting without claiming a live runner or a proven transport.
  service.eventWake=producerStatus;
- const handler=createMcpHandler(service,{registry,allowedHosts:config.allowedHosts??['127.0.0.1','localhost']});
+ const handler=createMcpHandler(service,{registry,allowedHosts:config.allowedHosts??['127.0.0.1','localhost'],
+  boardSubmissionMode:config.boardSubmissionMode??(config.boardStateDir===undefined?'standalone':'sibling')});
  unmount=ctx.webServer.register({kind:'exact',path:endpoint,handler:(req,res)=>{void handler(req,res);}});
  await service.recover();
  // Shutdown order matters: stop accepting new project transitions first, then close the

@@ -8,13 +8,14 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { BoardStore } from '../src/board/store.mjs';
 import { carrierSubmissionTicket, serveSubmissionBinding, submissionSocket } from '../src/board/dsh-binding.mjs';
 import { acquireSessionPin, getCommandReceipt, releaseSessionPin, submitCommand, tryClaimSessionCleanup } from '../src/board/commands.mjs';
-import { assertWorkspaceAvailable, dispatchPreempt } from '../src/board/preempt.mjs';
+import { assertWorkspaceAvailable, claimGitWorkspaces, dispatchPreempt } from '../src/board/preempt.mjs';
 import { consumeOwnerCommands, settleBoundary } from '../src/board/wake.mjs';
 import { normalizePeerConfig } from '../src/peer/config.mjs';
 import { applyLineage } from '../src/peer/lineage.mjs';
 import { createPeerServer } from '../src/peer/server.mjs';
 import { BridgeService } from '../src/service.mjs';
 import { TaskStore } from '../src/store.mjs';
+import { WorkspaceManager } from '../src/workspaces.mjs';
 import { createDispatcher } from '../src/mcp.mjs';
 import { mountBridge } from '../src/bootstrap.mjs';
 import { makeTestDir } from './helpers/test-root.mjs';
@@ -34,8 +35,9 @@ async function fixture(t, { harness='dsh', facts={}, fetchImpl, jobs, remote=fal
   const srv = createPeerServer({ config:{ ...config,bridge:{url:'http://localhost:3080/mcp'} },env,
     resolveLineage:async()=>applyLineage(env,null),bridgeClient:{controllerIdentity:async()=>({ self:'alice' })},
     jobs,fetchImpl,startSweepTimer:false });
-  const { treeId } = await srv.call('board_status');
-  const owner = remote ? 'other-owner' : treeId;
+  const binding = await srv.dshSubmissionBinding();
+  const { treeId } = binding;
+  const owner = remote ? 'other-owner' : binding.owner;
   board.upsertWorker({ workerId:'worker',treeId,rootTask:treeId,principal:'alice',owner,harness,attemptId:'a1',
     state:'running',controlRev:0,facts:{ cwd,taskId:'task',sessionId:'session',mode:'delegate',
       parkedReason:null,lastVerifiableStep:null,workspace:null,pendingCommands:[],missingEvidence:[],
@@ -177,7 +179,7 @@ test('direct child kill ACK leaves restart, integration and cleanup blocked', as
     await assert.rejects(other.call('peer_ask',{target:'claude-code',mode:'review',cwd:f.cwd,prompt:'restart',waitMs:0}),{code:'WORKSPACE_PINNED'});
   } finally { await other.close(); }
   assert.equal(launches,0);
-  assert.deepEqual(tryClaimSessionCleanup(f.board,{harness:'claude-code',sessionId:'session'}),{claimed:false,reasons:['dirty_workspace']});
+  assert.deepEqual(tryClaimSessionCleanup(f.board,{harness:'claude-code',sessionId:'session'}),{claimed:false,reasons:['active_attempt','dirty_workspace']});
 });
 
 test('DSH workspace tools honor the shared peer Board before review invalidation, Git changes or cleanup', async t => {
@@ -251,6 +253,68 @@ test('DSH workspace tools honor the shared peer Board before review invalidation
     assert.equal(existsSync(workspace.path),false);
     assert.equal(git(repository,'worktree','list','--porcelain').toString().includes(workspace.branch),false);
   } finally { await host.close(); }
+});
+
+test('DSH dispatch checks every effective write root, including roots outside the task cwd', async t => {
+  const f = await fixture(t, { remote:true });
+  const cwd = path.join(f.root,'unrelated');
+  mkdirSync(cwd);
+  const store = new TaskStore({directory:path.join(f.root,'tasks'),ownerId:'host'});
+  let starts = 0;
+  const service = new BridgeService({store,boardStateDir:f.stateDir,adapter:{
+    models:async()=>[{provider:'deepseek-official',models:[{id:'deepseek-flash'}]}],
+    start:async()=>{ starts++; return {}; },
+  }});
+  try {
+    await f.srv.call('board_command',args);
+    const task = await service.submit({schemaVersion:1,idempotencyKey:'other-root',revision:1,projectId:'test',
+      title:'write two roots',objective:'bounded write',cwd,role:'implement',acceptance:['write'],materials:[],contractVersion:'1',
+      scope:{readRoots:[f.root],writeRoots:[cwd,path.join(f.cwd,'out')],allowedTools:['write'],
+        allowShell:false,allowNetwork:false,allowDelegation:false}},{submittedBy:'alice',via:null});
+    for (let i=0;i<100 && !store.get(task.id).endedAt;i++) await delay(10);
+    const settled = store.get(task.id);
+    assert.equal(settled.status,'failed');
+    assert.equal(settled.error.code,'WORKSPACE_PINNED');
+    assert.equal(settled.stopConfirmed,true);
+    assert.equal(Boolean(settled.dispatchStarted),false);
+    assert.equal(starts,0);
+  } finally { service.close(); store.close(); }
+});
+
+test('a preempt competing with an executing Git merge can acquire ownership only after Git exits', async t => {
+  const f = await fixture(t,{remote:true});
+  git(f.cwd,'init','-q','-b','main');
+  const tree = git(f.cwd,'write-tree').toString().trim();
+  const commit = (...args) => git(f.cwd,'-c','user.name=Fixture','-c','user.email=test@example.invalid',
+    'commit-tree',tree,...args).toString().trim();
+  const base = commit('-m','base');
+  git(f.cwd,'update-ref','HEAD',base);
+  const manager = new WorkspaceManager({root:path.join(f.root,'managed'),
+    beforeMutation:(_id,operation,_target,roots)=>claimGitWorkspaces(f.stateDir,{},operation,roots)});
+  const work = await manager.create({taskId:'work',repository:f.cwd,baseRef:'HEAD'});
+  const head = commit('-p',base,'-m','change');
+  git(work.path,'update-ref','HEAD',head);
+  const review = await manager.review(work,{head,contractVersion:'1',passed:true,checks:[]});
+  const hooks = path.join(f.cwd,'.git','hooks');
+  writeFileSync(path.join(hooks,'post-merge'), '#!/bin/sh\n: > .git/merge-started\ni=0\nwhile [ ! -f .git/merge-finish ] && [ "$i" -lt 300 ]; do sleep 0.1; i=$((i+1)); done\n', {mode:0o755});
+  git(f.cwd,'config','core.hooksPath',hooks);
+  const merging = manager.integrate(work,{targetRepository:f.cwd,review,contractVersion:'1',checks:[]});
+  try {
+    while (!existsSync(path.join(f.cwd,'.git','merge-started'))) {
+      const finished = await Promise.race([merging.then(()=>true),delay(50,false)]);
+      assert.equal(finished,false,'Git exited before the post-merge hook signalled');
+    }
+    await assert.rejects(f.srv.call('board_command',args),{code:'WORKSPACE_PINNED'});
+    await assert.rejects(rpc(f.srv),{code:'BOARD_COMMAND_NOT_FOUND'});
+  } finally {
+    writeFileSync(path.join(f.cwd,'.git','merge-finish'),'');
+    await merging;
+  }
+  assert.equal(git(f.cwd,'rev-parse','HEAD').toString().trim(),head);
+  await f.srv.call('board_command',args);
+  assert.equal(f.row().preempt.status,'received');
+  assert.throws(()=>claimGitWorkspaces(f.stateDir,{},'integrate',[work.path,f.cwd]),{code:'WORKSPACE_PINNED'});
+  assertWorkspaceAvailable(f.board,work.path,'cleanup');
 });
 
 test('desktop queue, agentapi and unmanaged delegates report unsupported without process cancellation', async t => {
@@ -347,7 +411,7 @@ test('attempt-bound DSH host receipts require a contained scope and zero live ch
   }
 });
 
-test('real bridge_submit retains pins through a delayed stop and releases only the accepted artifact', async t => {
+test('a native controller session recovers a preempt after restart and releases only the accepted artifact', async t => {
   const root = makeTestDir('board-handoff');
   const cwd = path.join(root,'work'), stateDir = path.join(root,'board');
   mkdirSync(cwd);
@@ -371,13 +435,15 @@ test('real bridge_submit retains pins through a delayed stop and releases only t
   const dispatch = createDispatcher(service);
   const context = {principal:{id:'alice',admin:false},controllerIds:['alice'],via:null};
   const config = normalizePeerConfig({schemaVersion:1,stateDir,peers:{'claude-code':{executable:process.execPath}}});
-  const env = {AGENT_BRIDGE_SELF:'codex',DSH_MCP_TOKEN:'fixture'};
-  const peer = createPeerServer({config:{...config,bridge:{url:'http://localhost:3080/mcp'}},env,
-    bridgeClient:{controllerIdentity:async()=>({self:'alice'})},resolveLineage:async()=>applyLineage(env,null),
+  const session = randomUUID();
+  const open = (thread, principal = 'alice') => createPeerServer({config:{...config,bridge:{url:'http://localhost:3080/mcp'}},
+    env:{AGENT_BRIDGE_SELF:'codex',DSH_MCP_TOKEN:'fixture',CODEX_THREAD_ID:thread},
+    bridgeClient:{controllerIdentity:async()=>({self:principal})},resolveLineage:async env=>applyLineage(env,null),
     taskStore:store,startSweepTimer:false,fetchImpl:async(_url,options) => {
       const {name,arguments:args} = JSON.parse(options.body).params;
       return Response.json({result:{structuredContent:await dispatch(name,args,context)}});
     }});
+  let peer = open(session);
   const socket = submissionSocket(randomUUID());
   const closeBinding = await serveSubmissionBinding(socket,stateDir,()=>peer.dshSubmissionBinding());
   t.after(async()=>{ await closeBinding(); await peer.close(); service.close(); store.close(); rmSync(root,{recursive:true,force:true}); });
@@ -401,6 +467,20 @@ test('real bridge_submit retains pins through a delayed stop and releases only t
     const handoff = {commandId:'brake',artifactRef:cwd};
     await assert.rejects(peer.call('board_handoff',handoff),{code:'STOP_UNCONFIRMED'});
     assert.throws(()=>assertWorkspaceAvailable(board,cwd,'restart'),{code:'WORKSPACE_PINNED'});
+    const receipt = await rpc(peer);
+    const binding = await peer.dshSubmissionBinding();
+    await peer.close();
+    for (const foreign of [open(randomUUID()), open(session, 'bob'), open(undefined)]) {
+      try {
+        await assert.rejects(rpc(foreign),{code:'BOARD_COMMAND_NOT_FOUND'});
+        await assert.rejects(foreign.call('board_handoff',handoff),{code:'BOARD_COMMAND_NOT_FOUND'});
+      } finally { await foreign.close(); }
+    }
+    peer = open(session);
+    const resumedBinding = await peer.dshSubmissionBinding();
+    assert.equal(resumedBinding.treeId,binding.treeId);
+    assert.notEqual(resumedBinding.owner,binding.owner);
+    assert.deepEqual(await rpc(peer),receipt);
     callbacks.onResult({status:'cancelled',text:'stopped',stopConfirmed:true,activeJobs:0,activeChildren:0});
     await assert.rejects(peer.call('board_handoff',{...handoff,artifactRef:root}),{code:'ARTIFACT_MISMATCH'});
     assert.throws(()=>assertWorkspaceAvailable(board,cwd,'restart'),{code:'WORKSPACE_PINNED'});

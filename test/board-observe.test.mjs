@@ -335,11 +335,24 @@ test('recovery projects a lost peer as unknown with missing owner evidence', asy
   const dir = path.join(f.config.stateDir, 'jobs', id);
   mkdirSync(dir, { recursive: true });
   const workspace = await sampleWorkspace(f.cwd);
+  const board = new BoardStore({ stateDir: f.config.stateDir });
+  board.upsertWorker({ workerId: id, treeId, principal: 'alice', rootTask: treeId, owner: 'old', harness: 'claude-code',
+    attemptId: id, controlRev: 0, state: 'running', facts: { parkedReason: null, capabilities: {},
+      lastVerifiableStep: null, workspace, pendingCommands: [], missingEvidence: [] } });
+  board.close();
   writeFileSync(path.join(dir, 'job.json'), JSON.stringify({ jobId: id, status: 'running',
     boardBinding: { principal: 'alice', treeId, rootTask: treeId, parentWorkerId: null }, workspace,
     root: 'codex', target: 'claude-code', cwd: f.cwd, ownerPid: null, startedAt: 1, endedAt: null,
     lastHostEventAt: 1, stdoutBytes: 0, stderrBytes: 0, liveSteps: false, lastVerifiableStep: null }));
-  assert.equal((await srv.call('peer_list')).jobs[0].status, 'lost');
+  const foreign = 'peer-2234567890123-abcd1234';
+  const foreignDir = path.join(f.config.stateDir, 'jobs', foreign);
+  mkdirSync(foreignDir);
+  const foreignJournal = JSON.stringify({ jobId: foreign, status: 'running', title: 'private',
+    sessionId: 'private-session', boardBinding: { principal: 'alice', treeId: 'other-tree' } });
+  writeFileSync(path.join(foreignDir, 'job.json'), foreignJournal);
+  const listed = (await srv.call('peer_list', { limit: 1 })).jobs;
+  assert.deepEqual(listed.map(job => [job.jobId, job.status]), [[id, 'lost']]);
+  assert.equal(readFileSync(path.join(foreignDir, 'job.json'), 'utf8'), foreignJournal);
   const [lost] = (await srv.call('board_status')).workers;
   assert.equal(lost.state, 'unknown');
   assert.deepEqual(lost.facts.missingEvidence, ['owner']);
@@ -359,6 +372,9 @@ test('R5 scopes status, event cursors and capabilities to a verified delegate an
   assert.deepEqual(ids(await delegate.call('board_status')), visible);
   assert.deepEqual(ids(await root.call('board_status')), [...visible, sibling.jobId].sort());
   assert.deepEqual(ids(await other.call('board_status')), [foreign.jobId]);
+  assert.deepEqual((await delegate.call('peer_list')).jobs.map(job => job.jobId).sort(), visible);
+  assert.deepEqual((await root.call('peer_list')).jobs.map(job => job.jobId).sort(), [...visible, sibling.jobId].sort());
+  assert.deepEqual((await other.call('peer_list', { limit: 1 })).jobs.map(job => job.jobId), [foreign.jobId]);
   assert.deepEqual(ids(await delegate.call('board_status', { workerIds: [] })), []);
   const events = await delegate.call('board_events');
   assert.deepEqual([...new Set(events.events.map(e => e.workerId))].sort(), visible);
@@ -376,4 +392,5 @@ test('R5 scopes status, event cursors and capabilities to a verified delegate an
   await assert.rejects(unverified.call('board_status'), { code: 'BOARD_SCOPE_DENIED' });
   const disabled = f.server('antigravity', ancestor, { env: { DSH_BRIDGE_DISABLED: '1' } });
   await assert.rejects(disabled.call('board_status'), { code: 'BOARD_DISABLED' });
+  assert.deepEqual((await disabled.call('peer_list')).jobs, []);
 });

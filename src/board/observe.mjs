@@ -130,6 +130,13 @@ export class BoardObservationIndex {
       AND json_extract(facts,'$.mode')='delegate' AND json_extract(facts,'$.bridgeState')='enabled'`);
     this.visible = this.db.prepare(`SELECT worker_id AS id FROM workers WHERE principal=? AND tree_id=?
       AND (worker_id=? OR parent_worker_id=?)`);
+    const scopedWorkers = `SELECT worker_id,attempt_id,facts FROM workers WHERE principal=? AND tree_id=?
+      AND (? IS NULL OR worker_id=? OR parent_worker_id=?)`;
+    this.peerAttempts = this.db.prepare(`WITH visible AS (${scopedWorkers} AND harness<>'dsh')
+      SELECT worker_id AS id FROM visible UNION SELECT attempt_id FROM visible WHERE attempt_id IS NOT NULL
+      UNION SELECT e.attempt_id FROM board_events e JOIN visible v ON v.worker_id=e.worker_id WHERE e.attempt_id IS NOT NULL`);
+    this.dshTasks = this.db.prepare(`SELECT json_extract(facts,'$.taskId') AS id FROM
+      (${scopedWorkers} AND harness='dsh') WHERE json_extract(facts,'$.taskId') IS NOT NULL`);
     const collation = process.platform === 'win32' ? 'COLLATE NOCASE' : '';
     this.overlap = this.db.prepare(`SELECT 1 FROM workers WHERE worker_id<>?
       AND json_extract(facts,'$.cwd') = ? ${collation}
@@ -229,7 +236,7 @@ if (!isMainThread && workerData?.boardWriter === true) {
       if (workspace && (state !== 'running' || record.stdoutBytes + record.stderrBytes === 0)) {
         workspace.sharedCwdUnknownAuthor ||= index.shared(worker);
       }
-      worker.facts.missingEvidence = [...(state === 'unknown' ? ['owner'] : []), ...workspaceEvidence(workspace)];
+      worker.facts.missingEvidence = [...(record.missingEvidence ?? []), ...(state === 'unknown' ? ['owner'] : []), ...workspaceEvidence(workspace)];
       store.upsertWorker(worker);
       if (record.stepSequence) {
         store.appendEvent({ ...worker, kind: 'step', at: record.lastVerifiableStep.at,

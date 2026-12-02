@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { readSubmissionBinding } from './board/dsh-binding.mjs';
+import { readSubmissionBinding, submissionTicketUnavailable } from './board/dsh-binding.mjs';
 import { hostname } from 'node:os';
 import { assertTaskWorkspaceAvailable } from './board/preempt.mjs';
 import { fail, realPath } from './contracts.mjs';
@@ -49,7 +49,7 @@ export const TOOLS=[
  ['bridge_submit','submit','Submit one bounded task. Defaults to Flash; returns durable task identity quickly. The complete packet shape is advertised in inputSchema.properties.packet.',object({packet:TASK_PACKET_SCHEMA}),['packet']],
  ['bridge_check','read','Read task state and cursor-based events; bounded wait does not cancel work.',object({...taskArgs,after:num,waitMs:num,limit:num}),['taskId']],
  ['bridge_result','read','Read complete result in repeatable slices with evidence and uncertainty. Omit attemptId for the current round or pass a round attemptId from a follow-up/dossier to read that earlier answer.',object({...taskArgs,offset:num,limit:num,attemptId:str}),['taskId']],
- ['bridge_dossier','read','Read-only closeout dossier for one owned task: the submitted request, effective route, workspace and review/integration evidence, acknowledgement and archive state. Large check output is truncated; read the full result with bridge_result.',object({...taskArgs}),['taskId']],
+ ['bridge_dossier','read','Read-only closeout dossier for one owned task: the submitted request, effective route, workspace and review/integration evidence, acknowledgement and archive state. Pass archiveStatusForSession to query the current host archive status of the exact attached session. Large check output is truncated; read the full result with bridge_result.',object({...taskArgs,archiveStatusForSession:str}),['taskId']],
  ['bridge_approve','mutate','Controller authorizes execution after checking understanding against existing user authorization.',object({...taskArgs,revision:num,understandingHash:str,boardDelivery:boardDeliverySchema}),['taskId','revision','understandingHash']],
  ['bridge_clarify','mutate','Clarify the understanding of one owned task in its existing session; only a task currently awaiting_approval is eligible, and any other state is rejected as a clarification conflict. Bounded versioned text is appended to the next understanding attempt as clearly delimited untrusted context; the original packet, scope, acceptance, model, workspace and revision stay unchanged. A clarification is never execution approval, the new understanding hash must still be approved, and an identical replay returns the same task without another attempt.',clarifyArgs,['taskId','revision','understandingHash','clarificationId','text']],
  ['bridge_followup','mutate','Ask one bounded follow-up question in the existing owned session of a settled read-only (investigate or review) task. Eligible only for a completed, failed or cancelled task with a host-confirmed stop, zero active jobs and children, and a persisted session receipt; project tasks, project workers and unapproved understanding-gated tasks are refused. The same session, packet, scope, model and permissions are reused and never widened. An identical followupId with identical content replays the original attempt without another turn; the same identifier with different content is a conflict. Read each round with bridge_result by attemptId.',followupArgs,['taskId','revision','afterAttemptId','followupId','text']],
@@ -86,13 +86,15 @@ const boundedText=(a,key,max)=>{
 };
 const ownedRevision=a=>{if(!Number.isSafeInteger(a.revision)||a.revision<1)fail('INVALID_ARGUMENTS','revision must be a positive safe integer',{field:'revision',expected:'positive safe integer'});};
 
-export function createDispatcher(service){
+export function createDispatcher(service,{boardSubmissionMode='standalone'}={}){
+ if(!['standalone','sibling'].includes(boardSubmissionMode))fail('INVALID_CONFIG','boardSubmissionMode must be standalone or sibling');
  validateToolPolicies(TOOLS);
  const execute=async(name,a,context)=>{
   switch(name){
    case 'bridge_submit':{
     let boardBinding;
     if(context.boardTicket)boardBinding=await readSubmissionBinding(service.boardStateDir,context.boardTicket,context.principal.id);
+    else if(boardSubmissionMode==='sibling')throw submissionTicketUnavailable();
     else if(service.boardStateDir){
      // Bare HTTP has no verified harness session. Keep it in a private task tree
      // and retain its ordinary authenticated bridge_check/bridge_* controls.
@@ -104,7 +106,7 @@ export function createDispatcher(service){
    }
    case 'bridge_check':return service.wait(a.taskId,a);
    case 'bridge_result':return service.result(a.taskId,a);
-   case 'bridge_dossier':return service.dossier(a.taskId);
+   case 'bridge_dossier':return service.dossier(a.taskId,{archiveStatusForSession:a.archiveStatusForSession});
    case 'bridge_approve':return service.approve(a.taskId,a);
    case 'bridge_clarify':return service.clarify(a.taskId,{revision:a.revision,understandingHash:a.understandingHash,clarificationId:a.clarificationId,text:a.text});
    case 'bridge_followup':return service.followup(a.taskId,{revision:a.revision,afterAttemptId:a.afterAttemptId,followupId:a.followupId,text:a.text});
@@ -242,9 +244,9 @@ export function createDispatcher(service){
  };
 }
 
-export function createMcpHandler(service,{registry,allowedHosts=['127.0.0.1','localhost'],maxBodyBytes=2_000_000}={}){
+export function createMcpHandler(service,{registry,allowedHosts=['127.0.0.1','localhost'],maxBodyBytes=2_000_000,boardSubmissionMode}={}){
  if(!registry||typeof registry.authenticate!=='function'||!Array.isArray(registry.ids))fail('AUTH_UNAVAILABLE','Controller registry required',{field:'registry',expected:'configured credential source available'});
- const call=createDispatcher(service);
+ const call=createDispatcher(service,{boardSubmissionMode});
  // Expose only bounded field/expected guidance from a domain error; never the raw
  // details object, which may carry paths, hashes or other internals.
  const safeDetails=details=>{
@@ -279,7 +281,7 @@ export function createMcpHandler(service,{registry,allowedHosts=['127.0.0.1','lo
    else if(msg.method==='tools/list')result={tools:TOOLS};
    else if(msg.method==='tools/call'){
     try{const value=await call(msg.params?.name,msg.params?.arguments,context);result={content:[{type:'text',text:JSON.stringify(value)}],structuredContent:value};}
-    catch(e){const details=safeDetails(e&&e.details);result={isError:true,content:[{type:'text',text:JSON.stringify({code:e.code??'INTERNAL',message:e.message,...(details?{details}:{})})}]};}
+    catch(e){const details=safeDetails(e&&e.details);result={isError:true,content:[{type:'text',text:JSON.stringify({code:e.code??'INTERNAL',message:e.message,...(e.retryable===true?{retryable:true}:{}),...(details?{details}:{})})}]};}
    }else{send(res,200,{jsonrpc:'2.0',id:msg.id,error:{code:-32601,message:'Method not found'}});return;}
    send(res,200,{jsonrpc:'2.0',id:msg.id,result});
   }catch{if(!res.headersSent)send(res,500,{error:'bridge request failed'});else res.end();}

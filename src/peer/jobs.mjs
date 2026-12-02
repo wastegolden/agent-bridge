@@ -24,6 +24,8 @@ import { hostname } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { stripBridgeCredentials } from '../bridge-credentials.mjs';
+import { acquireSessionPin, releaseSessionPin } from '../board/commands.mjs';
+import { BoardStore } from '../board/store.mjs';
 import { observePeerLine, sampleWorkspace } from '../board/observe.mjs';
 import { PeerPolicyError } from './chain.mjs';
 import { createAntigravityOutputParser, createCodexOutputParser, formatAntigravityInput, parseClaudeOutput } from './cli.mjs';
@@ -39,7 +41,7 @@ const JOB_ID_RE = /^peer-\d{13}-[0-9a-f]{8}$/;
 
 // Split NDJSON before decoding. A frame can span arbitrary pipe chunks, including
 // a split UTF-8 character. Discard an over-limit frame through its next newline.
-function byteFrames(acceptLine) {
+function byteFrames(acceptLine, onDiscard) {
   let buffer, used = 0, discarding = false;
   return {
     write(chunk) {
@@ -48,6 +50,7 @@ function byteFrames(acceptLine) {
         const end = newline < 0 ? chunk.length : newline;
         const size = used + end - start;
         if (!discarding && size > MAX_PARSE_BYTES) {
+          onDiscard();
           discarding = true;
           buffer = undefined;
           used = 0;
@@ -200,6 +203,7 @@ export function createPeerJobs({
 } = {}) {
   if (typeof stateDir !== 'string' || !path.isAbsolute(stateDir)) throw new PeerPolicyError('PEER_CONFIG_INVALID', 'stateDir must be absolute', { field: 'stateDir' });
   const jobsDir = path.join(stateDir, 'jobs');
+  const localJobIds = new Set();
   const live = new Map(); // jobId -> entry
   let pendingStarts = 0;
   let recovered = null;
@@ -216,7 +220,7 @@ export function createPeerJobs({
   const peerSnapshot = record => {
     if (record.boardBinding) return snapshot(record);
     const { boardBinding, workspace, lastVerifiableStep, initSessionId, workerClaim, stepSequence, liveSteps,
-      lastHostEventAt, stdoutBytes, stderrBytes, ...job } = record;
+      lastHostEventAt, ...job } = record;
     return snapshot(job);
   };
 
@@ -461,9 +465,18 @@ export function createPeerJobs({
       stderrTail: stderrText.slice(-MAX_STDERR_TAIL),
       ...patch,
     });
-    if (record.status === 'cancelling') record.status = 'cancelled';
-    else if (record.status === 'timing_out') record.status = 'timed_out';
-    else if (record.status === 'running') record.status = record.exitCode === 0 && parsed.ok ? 'completed' : 'failed';
+    let terminalStatus = record.status;
+    if (record.status === 'cancelling') terminalStatus = 'cancelled';
+    else if (record.status === 'timing_out') terminalStatus = 'timed_out';
+    else if (record.status === 'running') {
+      const lostFrame = record.missingEvidence?.includes('oversizedOutputFrame');
+      if (lostFrame && record.exitCode === 0 && !entry.terminalEvent) {
+        record.missingEvidence.push('terminalOutcome');
+        record.errors.push('No terminal outcome was observed after an oversized output frame');
+      }
+      terminalStatus = record.exitCode === 0 && parsed.ok && (!lostFrame || entry.terminalEvent === 'success')
+        ? 'completed' : 'failed';
+    }
     if (record.boardBinding) {
       record.workspace = await sampleWorkspace(record.cwd, record.workspace);
       record.boardProjectionPending = hostname();
@@ -477,10 +490,12 @@ export function createPeerJobs({
         usage: record.usage,
         costUsd: record.costUsd,
         eventCounts: parsed.eventCounts ?? null,
+        ...(record.missingEvidence && { missingEvidence: record.missingEvidence }),
       });
     } catch (error) {
       logger({ phase: 'result', jobId: record.jobId, code: error?.code ?? 'E_PERSIST' });
     }
+    record.status = terminalStatus;
     // Board terminal visibility is also a promise that peer_result on another
     // server can read this attempt's result and frozen job record.
     await persist(entry);
@@ -557,7 +572,21 @@ export function createPeerJobs({
     }
     pendingStarts += 1;
     let entry;
+    const sessionRef = { harness: plan.target, sessionId: sessionIdRequested, holder: jobId, reason: 'active_attempt' };
+    let retentionStore;
+    const releaseSession = () => {
+      if (!retentionStore) return;
+      try { releaseSessionPin(retentionStore, sessionRef); }
+      catch (error) { logger({ phase: 'session-pin-release', jobId, code: error.code ?? 'BOARD_UNAVAILABLE' }); }
+      finally { retentionStore.close(); retentionStore = null; }
+    };
     try {
+      if (sessionIdRequested !== null) {
+        // Both explicit resume and Board wake reach this entry, including peer-only
+        // runs. The claim and the reference contend in the same SQLite transaction.
+        retentionStore = new BoardStore({ stateDir });
+        acquireSessionPin(retentionStore, sessionRef);
+      }
       await recover();
       const dir = dirOf(jobId);
       await mkdir(dir, { recursive: true });
@@ -624,8 +653,10 @@ export function createPeerJobs({
       entry.stdoutFile = logStream(path.join(dir, 'stdout.log'), entry, 'stdout');
       entry.stderrFile = logStream(path.join(dir, 'stderr.log'), entry, 'stderr');
       live.set(jobId, entry);
+      localJobIds.add(jobId);
     } finally {
       pendingStarts -= 1;
+      if (!live.has(jobId)) releaseSession();
     }
 
     const record = entry.record;
@@ -640,6 +671,7 @@ export function createPeerJobs({
         detached: process.platform !== 'win32',
       });
     } catch (error) {
+      releaseSession();
       record.errors.push(`spawn failed: ${error?.code ?? error?.message ?? 'E_SPAWN'}`);
       await settle(entry, { status: 'failed', exitCode: null });
       return peerSnapshot(record);
@@ -650,7 +682,8 @@ export function createPeerJobs({
     // early exit or error can never be emitted with nobody listening.
     if (entry.outputParser) {
       entry.frames = byteFrames(line => {
-        entry.outputParser.acceptLine(line);
+        const terminal = entry.outputParser.acceptLine(line);
+        if (terminal) entry.terminalEvent = terminal;
         const frame = observePeerLine(record.target, line, now());
         if (frame) Object.assign(record, frame);
         if (frame?.lastVerifiableStep) record.stepSequence++;
@@ -658,6 +691,9 @@ export function createPeerJobs({
           record.initSessionId = frame.sessionId;
           void persist(entry);
         }
+      }, () => {
+        record.missingEvidence = ['oversizedOutputFrame'];
+        entry.terminalEvent = null;
       });
     }
     child.stdout?.on('data', (chunk) => {
@@ -685,6 +721,7 @@ export function createPeerJobs({
       void settle(entry, {});
     });
     child.on('close', (code, signal) => {
+      releaseSession();
       void settle(entry, { exitCode: code, signal: signal ?? null });
     });
     child.stdin?.on('error', () => undefined);
@@ -705,7 +742,12 @@ export function createPeerJobs({
       void requestKill(entry, 'timeout');
     }, Math.min(timeoutMs, MAX_TIMER_MS));
     entry.timer.unref?.();
-    await Promise.all([entry.ledgerWrite, initialProjection]);
+    const [, initialProjected] = await Promise.all([entry.ledgerWrite, initialProjection]);
+    if (initialProjected === 'retry' && record.boardBinding) {
+      queueProjectionRetry(record.jobId, {
+        principal: record.boardBinding.principal, root: record.root, owner: record.boardBinding.owner,
+      });
+    }
     await persist(entry);
     logger({ phase: 'start', jobId, target: plan.target, mode: plan.mode });
     return peerSnapshot(record);
@@ -757,7 +799,7 @@ export function createPeerJobs({
       nextOffset: start + slice.length < text.length ? start + slice.length : null,
       totalChars: text.length,
       complete: true,
-      outcomeUnknown: false,
+      outcomeUnknown: record.missingEvidence?.includes('terminalOutcome') ?? false,
     };
   }
 
@@ -796,12 +838,15 @@ export function createPeerJobs({
     return null;
   }
 
-  async function list({ limit = 20, reconcileLost = true } = {}) {
-    if (reconcileLost) await recover();
+  async function list({ limit = 20, reconcileLost = true, jobIds, scope } = {}) {
+    // A scoped listing only opens attempts identified by Board or started locally.
+    const ids = jobIds ? [...new Set([...jobIds, ...localJobIds])].sort().reverse() : await listIds();
     const jobs = [];
-    for (const jobId of (await listIds()).slice(0, Math.max(1, Math.min(limit, 200)))) {
+    for (const jobId of ids) {
       try {
-        const record = await readRecord(jobId, reconcileLost);
+        let record = await readRecord(jobId, false);
+        if (jobIds && (record.boardBinding ? !isBoardJobVisible(scope, record) : !localJobIds.has(jobId))) continue;
+        if (reconcileLost) record = await reconcile(record);
         jobs.push({
           jobId: record.jobId,
           target: record.target,
@@ -818,6 +863,7 @@ export function createPeerJobs({
           chain: record.chain,
           ...(record.bridge ? { bridge: record.bridge } : {}),
         });
+        if (jobs.length >= Math.max(1, Math.min(limit, 200))) break;
       } catch {
         // skip unreadable job directories
       }

@@ -2654,6 +2654,22 @@ test('archive hides the owned settled session without cleanup, job kills or disp
   assert.notEqual(after.status, 'unknown')
 })
 
+test('sessionArchiveStatus reads the current registry set and retains unknown evidence', () => {
+  const host = createFakeHost()
+  const adapter = new DshAdapter(host.ctx)
+  const registry = host.ctx.get('workspaceRegistry')
+  registry.archivedSessionIds = ['another-session']
+  assert.equal(adapter.sessionArchiveStatus('s1'), false)
+  registry.archivedSessionIds = ['s1']
+  assert.equal(adapter.sessionArchiveStatus('s1'), true)
+  registry.archivedSessionIds = []
+  assert.equal(adapter.sessionArchiveStatus('s1'), false)
+  delete registry.archivedSessionIds
+  assert.equal(adapter.sessionArchiveStatus('s1'), null)
+  Object.defineProperty(registry, 'archivedSessionIds', { get() { throw Error('registry unavailable') } })
+  assert.equal(adapter.sessionArchiveStatus('s1'), null)
+})
+
 test('archive refuses a foreign session, unsettled work, queued work and live owned jobs', async () => {
   // Foreign session.
   {

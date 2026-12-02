@@ -173,7 +173,7 @@ export class BridgeService {
     return this.view(this.store.get(submitted.task.id));
   }
   view(task) {
-    const {packet,effectivePacket,result,prompt,callbackBinding,children,followups,...summary}=task;
+    const {packet,effectivePacket,result,prompt,callbackBinding,children,followups,boardBinding,boardDelivery,adoptedBoardDelivery,...summary}=task;
     // Follow-up snapshots may carry complete replaced results. The list/check view
     // exposes only the compact round index; the full history stays behind
     // bridge_result(attemptId) and bridge_dossier.
@@ -263,6 +263,7 @@ export class BridgeService {
     task=this.store.update(id,{prompt,effectivePacket:effective,startedAt:Date.now()});
     const attemptId=task.attemptId;
     const callbacks={onEvent:e=>this.onEvent(id,attemptId,e),onResult:r=>this.finish(id,r,attemptId)};
+    assertTaskWorkspaceAvailable(this.boardStateDir,task,'dispatch');
     // Mark dispatch before crossing the host boundary. A crash here reconciles as unknown, never auto replays.
     this.store.update(id,{dispatchStarted:true,dispatchPending:true});
     this.store.event(id,{type:'task/dispatching',revision:task.revision,attemptId});
@@ -736,7 +737,7 @@ export class BridgeService {
    * bounded to its LAST 4000 characters, so the dossier cannot mutate or bloat around
    * the full result that `result(id)` continues to serve. No state is changed here.
    */
-  dossier(id){
+  dossier(id,{archiveStatusForSession}={}){
     const task=this.store.get(id);
     const packet=task.packet&&typeof task.packet==='object'?task.packet:{};
     const controller=packet.metadata?.controller;
@@ -822,6 +823,11 @@ export class BridgeService {
         pinned:task.pinned===true
       },
       archive:dossierEvidence(task.archive),
+      ...(archiveStatusForSession!==undefined?{currentArchive:{
+        sessionId:task.sessionId??null,
+        archived:task.sessionId===archiveStatusForSession&&!this.cleaning.has(id)
+          ?this.adapter.sessionArchiveStatus?.(archiveStatusForSession)??null:null,
+      }}:{}),
       stop:{stopConfirmed:task.stopConfirmed===true,activeJobs:Number.isInteger(task.activeJobs)?task.activeJobs:null},
       result:{available:task.resultAvailable===true||resultText!==null,totalChars:resultText===null?null:resultText.length}
     };

@@ -1,23 +1,24 @@
 {
-  "boardStateDir": "F:/temp/agent-bridge-upstream/deploy-p0b/state",
+  "boardStateDir": "/path/to/agent-bridge/state",
+  "boardSubmissionMode": "sibling",
   "controllers": [
     {
       "id": "claude-code",
-      "tokenFile": "F:/temp/agent-bridge-upstream/deploy-p0b/credentials/claude-code.token"
+      "tokenFile": "/path/to/agent-bridge/credentials/claude-code.token"
     },
     {
       "id": "codex",
-      "tokenFile": "F:/temp/agent-bridge-upstream/deploy-p0b/credentials/codex.token"
+      "tokenFile": "/path/to/agent-bridge/credentials/codex.token"
     },
     {
       "id": "antigravity",
-      "tokenFile": "F:/temp/agent-bridge-upstream/deploy-p0b/credentials/antigravity.token"
+      "tokenFile": "/path/to/agent-bridge/credentials/antigravity.token"
     },
     {
       "id": "operator",
-      "tokenFile": "F:/temp/agent-bridge-upstream/deploy-p0b/credentials/operator.token",
+      "tokenFile": "/path/to/agent-bridge/credentials/operator.token",
       "admin": true
     }
   ],
-  "identityMigrationBackupDirectory": "F:/temp/agent-bridge-upstream/deploy-p0b/backups"
+  "identityMigrationBackupDirectory": "/path/to/agent-bridge/backups"
 }

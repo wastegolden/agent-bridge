@@ -360,6 +360,7 @@ test('prepared package supplies runtime without changing the old deployment or p
   const result = await switchClients({ ...f.options, preparedPlugin, dryRun: false }, f.deps);
   const mcp = JSON.parse(await readFile(path.join(f.codexDir, '.mcp.json'), 'utf8'));
   assert.equal(mcp.mcpServers.dsh_project.args[0], slash(path.join(preparedPlugin, 'bin/bridge.mjs')));
+  assert.deepEqual(mcp.mcpServers.dsh_project.args.slice(1), ['--sibling-bound']);
   assert.equal(await readFile(path.join(f.claudeDir, 'src/runtime.mjs'), 'utf8'), '// current runtime');
   assert.equal(await readFile(path.join(f.sourceDir, 'src/runtime.mjs'), 'utf8'), '// old deployment');
   assert.deepEqual(await readFile(path.join(preparedPlugin, '.claude-plugin/plugin.json')), sourceManifest);

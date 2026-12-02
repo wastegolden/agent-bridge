@@ -142,6 +142,7 @@ test('claude review exposes only read-only built-ins, no MCP, denies write tools
   assert.ok(delegate.args.includes('--strict-mcp-config'), 'a sub-controller uses credential-aware stdio MCP entries');
   const delegateMcp = JSON.parse(delegate.args[delegate.args.indexOf('--mcp-config') + 1]);
   assert.deepEqual(Object.keys(delegateMcp.mcpServers).sort(), ['plugin_agent-bridge_agent_peer', 'plugin_agent-bridge_dsh_project']);
+  assert.deepEqual(delegateMcp.mcpServers['plugin_agent-bridge_dsh_project'].args.slice(1), ['--sibling-bound']);
   assert.ok(!delegate.args.includes('--no-session-persistence'), 'a delegate session is persisted so it can be continued');
   assert.equal(delegate.args[delegate.args.indexOf('--resume') + 1], 'a73c13c2-5006-4731-b1d3-93a817b735bc');
 });
@@ -431,7 +432,9 @@ test('root claude-code consults codex; the child inherits the chain, not the cal
     const checked = await rpc(server, 'peer_check', { jobId: asked.job.jobId });
     for (const job of [asked.job, checked.job, result.job]) {
       for (const field of ['boardBinding', 'workspace', 'lastVerifiableStep', 'workerClaim', 'stepSequence',
-        'liveSteps', 'lastHostEventAt', 'stdoutBytes', 'stderrBytes']) assert.equal(Object.hasOwn(job, field), false, field);
+        'liveSteps', 'lastHostEventAt']) assert.equal(Object.hasOwn(job, field), false, field);
+      assert.equal(typeof job.stdoutBytes, 'number');
+      assert.equal(typeof job.stderrBytes, 'number');
     }
     const echo = JSON.parse(result.finalMessage.replace(/^CODEX-ECHO /, ''));
     assert.equal(echo.self, 'codex');

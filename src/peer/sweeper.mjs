@@ -416,7 +416,7 @@ async function verifyCleanupClaim({ harness, sessionId: id }, source, claim, dep
   if (claim) {
     if (claim.source !== source || claim.host !== hostname()) return null;
     if (!claim.uncertain && (claim.pid === process.pid ? activeClaims.has(claim.holder) : isProcessAlive(claim.pid))) return null;
-    if (claim.stage === 'claimed') return false; // no mutation passed its persistent dispatch fence
+    if (claim.stage === 'claimed' && harness !== DSH) return false; // no mutation passed its persistent dispatch fence
   }
   if (harness === CODEX && isUuid(id)) {
     const exists = await deps.codexThreads?.exists?.(id);
@@ -424,11 +424,10 @@ async function verifyCleanupClaim({ harness, sessionId: id }, source, claim, dep
     return exists === true && claim ? false : null;
   }
   if (harness === DSH && isDshSource(source)) {
-    const dossier = await deps.bridge?.dossier(source);
-    if (dossier?.taskId !== source || dossier.sessionId !== id || dossier.archive?.sessionId !== id) return null;
-    if (dossier.archive.archived === true && dossier.archive.uiHidden === true) return true;
-    return claim && dossier.archive.archived === false && dossier.archive.uiHidden === false
-      && dossier.archive.outcome !== 'unknown' ? false : null;
+    const dossier = await deps.bridge?.dossier(source, { archiveStatusForSession: id });
+    if (dossier?.taskId !== source || dossier.sessionId !== id || dossier.currentArchive?.sessionId !== id) return null;
+    if (dossier.currentArchive.archived === true) return true;
+    return claim && dossier.currentArchive.archived === false ? false : null;
   }
   if (!isUuid(id) || !claim?.dir) return null;
   let primary, companions;
@@ -671,10 +670,16 @@ export async function sweepRecords({
       let claim;
       let outcome;
       try {
-        if (actionForHarness(harness) !== 'skip' && statSync(path.join(stateDir, 'board.sqlite'), { throwIfNoEntry: false })) {
+        const hasBoard = statSync(path.join(stateDir, 'board.sqlite'), { throwIfNoEntry: false });
+        // A peer-only installation upgrading from main can already have resumable
+        // jobs. Create the first claim before touching any of their raw sessions.
+        const firstPeerClaim = !hasBoard && !isDryRun && !protectedRef && recordFileExists &&
+          [CODEX, CLAUDE, ANTIGRAVITY].includes(harness) && isUuid(id) &&
+          statSync(path.join(stateDir, 'jobs'), { throwIfNoEntry: false });
+        if (actionForHarness(harness) !== 'skip' && (hasBoard || firstPeerClaim)) {
           if (!id.trim()) throw new Error('Board session ID unavailable');
           // Opening read-only first also rejects corrupt or empty Board files without initializing them.
-          const reader = new BoardStore({ stateDir, readOnly: true });
+          const reader = new BoardStore({ stateDir, readOnly: !firstPeerClaim });
           let reasons, prior;
           try {
             reasons = sessionCleanupReasons(reader.db, target);

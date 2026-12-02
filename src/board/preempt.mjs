@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { createReadStream, realpathSync, statSync } from 'node:fs';
 import { copyFile, lstat, mkdir, mkdtemp, readFile, readlink, realpath, writeFile } from 'node:fs/promises';
@@ -45,6 +45,12 @@ export function confirmedDshStop(task) {
 // Also called at ingress, before an owner has to be alive to claim the command.
 export function pinPreempt(tx, w, facts) {
   const directory = directoryKey(facts.workspace?.path ?? facts.cwd ?? facts.workspace?.cwd ?? facts.resumePoint?.cwd);
+  if (directory) {
+    const operations = tx.db.prepare("SELECT substr(session_id,11) AS directory FROM session_pins WHERE holder GLOB 'git-operation/*' AND session_id LIKE 'workspace:%'").all();
+    if (operations.some(row => overlaps(row.directory, directory) || overlaps(directory, row.directory))) {
+      throw error('WORKSPACE_PINNED', 'Preemption blocked by a running Git operation');
+    }
+  }
   for (const sessionId of new Set([directory && 'workspace:' + directory, facts.sessionId, facts.resumePoint?.initSessionId].filter(Boolean))) {
     acquireSessionPin(tx, { harness: w.harness, sessionId, holder: w.worker_id, reason: 'dirty_workspace' });
   }
@@ -76,18 +82,43 @@ export function assertWorkspaceAvailable(store, cwd, operation, { includeActiveP
 
 // Runs in the DSH host, which shares the peer Board but has its own TaskStore.
 export function assertTaskWorkspaceAvailable(stateDir, task, operation, targetRepository) {
+  const writeRoots = operation === 'dispatch' ? task.effectivePacket.scope.writeRoots : null;
+  if (writeRoots?.length === 0) return;
   if (!stateDir || !statSync(path.join(stateDir, 'board.sqlite'), { throwIfNoEntry: false })) return;
   const board = new BoardStore({ stateDir, readOnly: true });
   try {
     // A v1 reader has worker observations; v2 introduced session_pins.
     const hasSessionPins = board.db.prepare('PRAGMA user_version').get().user_version >= 2;
-    if (hasSessionPins && task.sessionId && isSessionPinned(board, { harness: 'dsh', sessionId: task.sessionId })) {
+    if (!writeRoots && hasSessionPins && task.sessionId && isSessionPinned(board, { harness: 'dsh', sessionId: task.sessionId })) {
       throw error('WORKSPACE_PINNED', operation + ' blocked by a Board session pin');
     }
-    for (const cwd of [task.workspace?.path ?? task.packet?.cwd, targetRepository].filter(Boolean)) {
+    for (const cwd of writeRoots ?? [task.workspace?.path ?? task.packet?.cwd, targetRepository].filter(Boolean)) {
       assertWorkspaceAvailable(board, cwd, operation, { includeActivePeers: true, hasSessionPins });
     }
   } finally { board.close(); }
+}
+
+// A committed workspace pin covers the entire child-process lifetime without
+// holding SQLite's write lock while Git runs. Preemption competes in its own
+// BEGIN IMMEDIATE transaction and can retry after this holder releases.
+export function claimGitWorkspaces(stateDir, task, operation, directories) {
+  const board = new BoardStore({ stateDir });
+  const holder = 'git-operation/' + randomUUID();
+  try {
+    board.writeTransaction((db, at) => {
+      if (task.sessionId && isSessionPinned(board, { harness:'dsh', sessionId:task.sessionId })) {
+        throw error('WORKSPACE_PINNED', operation + ' blocked by a Board session pin');
+      }
+      const tx = { db, writeTransaction: fn => fn(db, at) };
+      const roots = new Set(directories.map(directoryKey));
+      for (const root of roots) assertWorkspaceAvailable(board, root, operation, { includeActivePeers:true });
+      for (const root of roots) acquireSessionPin(tx, { harness:'dsh', sessionId:'workspace:' + root, holder, reason:'dirty_workspace' });
+    });
+  } catch (err) { board.close(); throw err; }
+  return () => {
+    try { board.db.prepare("DELETE FROM session_pins WHERE harness='dsh' AND holder=? AND reason='dirty_workspace'").run(holder); }
+    finally { board.close(); }
+  };
 }
 
 // Git emits NUL-separated paths, including newlines and tabs within names.

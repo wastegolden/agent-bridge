@@ -30,6 +30,7 @@ import { createPeerJobs } from '../src/peer/jobs.mjs';
 import { applyLineage } from '../src/peer/lineage.mjs';
 import { readIndex } from '../src/peer/records.mjs';
 import { createPeerServer } from '../src/peer/server.mjs';
+import { BoardStore } from '../src/board/store.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, 'fixtures', 'fake-peer-cli.mjs');
@@ -123,7 +124,7 @@ async function waitForCall(threads, method, timeoutMs = 15_000) {
  * directory, the offline peer CLIs and an injected clock at CLOSED_AT. The job manager is
  * built BY THE SERVER (through jobsFactory) so its onSettled hook is the one under test.
  */
-async function withPeer({ self = 'claude-code', bridgeClient = null, records = {}, codex = {}, threads = null, startSweepTimer = false } = {}, fn) {
+async function withPeer({ self = 'claude-code', bridgeClient = null, records = {}, codex = {}, threads = null, startSweepTimer = false, resolveLineage } = {}, fn) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'peer-records-'));
   const project = path.join(root, 'project');
   const stateDir = path.join(root, 'state');
@@ -142,6 +143,7 @@ async function withPeer({ self = 'claude-code', bridgeClient = null, records = {
   let currentNow = CLOSED_AT;
   const now = () => currentNow;
   const server = createPeerServer({
+    resolveLineage,
     env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, AGENT_BRIDGE_SELF: self },
     config,
     jobsFactory: (options) => createPeerJobs({ ...options, spawnImpl: fakeSpawn, shutdownGraceMs: 15_000 }),
@@ -321,6 +323,7 @@ test('closeout selects each stored peer binding and recovers only the originatin
       // cannot establish ownership of that tree from the public task label.
       const ledger = path.join(config.stateDir, 'jobs', named.jobId, 'job.json');
       const historical = JSON.parse(await readFile(ledger, 'utf8'));
+      historical.boardBinding.treeId = historical.boardBinding.owner;
       delete historical.boardBinding.version;
       delete historical.boardBinding.rootSession;
       await writeFile(ledger, JSON.stringify(historical));
@@ -413,7 +416,22 @@ test('record_closeout writes the record, record_list shows it and cleanup_run sw
 
 test('record_closeout reads a bridge task through the injected bridge client and record_list sorts newest first', async () => {
   const bridge = makeBridge();
-  await withPeer({ bridgeClient: bridge }, async ({ server, project, setNow }) => {
+  await withPeer({ bridgeClient: bridge, resolveLineage: async env => applyLineage(env, null) }, async ({ server, project, setNow, stateDir }) => {
+    const { treeId } = await server.call('board_status');
+    const board = new BoardStore({ stateDir });
+    try {
+      for (const id of ['t-1','t-2','foreign']) {
+        board.upsertWorker({ workerId: id, treeId: id === 'foreign' ? 'other-tree' : treeId, principal: 'claude-code',
+          rootTask: treeId, owner: 'owner', harness: 'dsh', state: 'settled', controlRev: 0,
+          facts: { taskId: id, parkedReason: null, lastVerifiableStep: null, workspace: null,
+            capabilities: {}, pendingCommands: [], missingEvidence: [] } });
+      }
+    } finally { board.close(); }
+    bridge.calls.length = 0;
+    const refused = await rpc(server, 'record_closeout', { title: 'Mixed', outcome: 'accepted', conclusion: 'x', bridgeTaskIds: ['t-1','foreign'] });
+    assert.equal(refused.error.code, 'BOARD_SCOPE_DENIED');
+    assert.deepEqual(bridge.calls, [['identity']]);
+    bridge.calls.length = 0;
     bridge.dossiers.set('t-1', {
       taskId: 't-1',
       title: 'DSH task',
@@ -432,7 +450,7 @@ test('record_closeout reads a bridge task through the injected bridge client and
     assert.equal(closed.reused, false);
     assert.equal(closed.eligibleAt, CLOSED_AT + 3 * DAY_MS);
     assert.equal(closed.owner, 'claude-code');
-    assert.deepEqual(bridge.calls, [['dossier', 't-1'], ['resultText', 't-1'], ['identity']]);
+    assert.deepEqual(bridge.calls, [['identity'], ['dossier', 't-1'], ['resultText', 't-1'], ['identity']]);
     assert.deepEqual(closed.sessions, [{ harness: 'dsh', id: 'sess-dsh-1', source: 't-1', revision: 4, submittedBy: 'claude-code' }]);
     assert.equal(path.dirname(closed.path), path.join(project, '.agent-bridge', 'records'));
     const content = await readFile(closed.path, 'utf8');

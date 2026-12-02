@@ -23,6 +23,7 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 
 import { bridgeViaHeaders, resolveBridgeCredential } from './bridge-credentials.mjs';
+import { submissionTicketUnavailable } from './board/dsh-binding.mjs';
 import { receiptFilePath } from './watchdog-receipts.mjs';
 import { observeSubmitForWatchdog } from './watchdog.mjs';
 import { isLocalAbsolutePath, normalizeWatchdogConfig, WATCHDOG_CONFIG_ENV } from './watchdog-config.mjs';
@@ -220,8 +221,11 @@ export function createCarrier({
     try {
       token = await resolveCarrierToken({ env, readFileImpl, credentialFile });
       if (token === null) throw new Error('DSH bridge credential unavailable');
-      const boardTicket = described?.name === 'bridge_submit' && getSubmissionTicket && env.DSH_BRIDGE_DISABLED !== '1'
-        ? await getSubmissionTicket() : null;
+      let boardTicket;
+      if (described?.name === 'bridge_submit' && getSubmissionTicket) {
+        boardTicket = await getSubmissionTicket();
+        if (!boardTicket) throw submissionTicketUnavailable();
+      }
       const response = await fetchImpl(endpoint, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...bridgeViaHeaders(env),
@@ -242,7 +246,8 @@ export function createCarrier({
     } catch (e) {
       if (described?.hasId === true) {
         const message = token === null ? e.message : String(e.message).split(token).join('[redacted]');
-        stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: described.id, error: { code: -32000, message } })}\n`);
+        stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: described.id, error: { code: -32000, message,
+          ...(e.code === 'BOARD_TICKET_UNAVAILABLE' ? { data: { code: e.code, retryable: true } } : {}) } })}\n`);
         return { replied: true, code: -32000 };
       }
       return { replied: false, code: -32000 };

@@ -309,6 +309,8 @@ test('peer configs share a preexisting stateDir, use their own credentials and p
   assert.equal(path.resolve(overlap.identityMigrationBackupDirectory), path.resolve(config.identity.migrationBackupDirectory));
   assert.equal(overlap.boardStateDir, claudePeer.stateDir);
   assert.equal(final.boardStateDir, codexPeer.stateDir);
+  assert.equal(overlap.boardSubmissionMode, 'sibling');
+  assert.equal(final.boardSubmissionMode, 'sibling');
   assert.equal(await exists(config.identity.migrationBackupDirectory), true);
   loadControllerRegistry(overlap.controllers);
   loadControllerRegistry(final.controllers);
@@ -441,6 +443,7 @@ test('Codex MCP config migrates to A3 stdio carriers and generated launchers pro
     assert.equal(mcp.mcpServers[name].env.dsh_bridge_url, undefined);
   }
   assert.match(mcp.mcpServers.dsh_project.args[0], /plugin[\\/]bin[\\/]bridge\.mjs$/);
+  assert.deepEqual(mcp.mcpServers.dsh_project.args.slice(1), ['--sibling-bound']);
   assert.match(mcp.mcpServers.agent_peer.args[0], /plugin[\\/]bin[\\/]peer-mcp\.mjs$/);
   assert.equal(path.resolve(mcp.mcpServers.agent_peer.env.AGENT_PEER_CONFIG), path.resolve(identityLayout(config).peerFiles.codex));
 

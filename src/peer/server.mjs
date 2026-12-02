@@ -397,7 +397,9 @@ export function createPeerServer({
   const nativeSession = sessionEnv && bridgeEnvValue(env, sessionEnv);
   const rootSession = nativeSession && SESSION_ID_RE.test(nativeSession)
     ? createHash('sha256').update(JSON.stringify([self, nativeSession])).digest('hex') : null;
-  const defaultRootTask = rootSession ? `session-${rootSession}` : instanceTask;
+  // A verified native session shares its Board tree across MCP lifetimes. Without
+  // that identity the tree is private to this instance, even for the same task label.
+  const defaultRootTask = `session-${rootSession ?? randomUUID()}`;
   const processStartedAt = defaultProcessStartTime();
   let recoveryScope;
   function recoverMailbox() {
@@ -476,7 +478,7 @@ export function createPeerServer({
       throw new PeerPolicyError('BOARD_SCOPE_DENIED', 'Board controller identity is unbound or changed');
     }
     let parentWorkerId = ancestorJobId;
-    let treeId = instanceTask;
+    let treeId = defaultRootTask;
     let rootTask = boardRootTask ?? defaultRootTask;
     if (!context.isRoot) {
       const binding = openBoardReader()?.db.prepare(`SELECT tree_id AS treeId, root_task AS rootTask, worker_id AS parentWorkerId FROM workers
@@ -495,7 +497,7 @@ export function createPeerServer({
     if (!readOnly) {
       // A verified root can reconcile a dead local owner's outstanding receipts
       // after restart. Delegates remain limited to their direct children.
-      recoveryScope = { principal, treeId: context.isRoot ? null : treeId, parentWorkerId };
+      recoveryScope = { principal, treeId, parentWorkerId };
       recoverMailbox();
     }
     if (!readOnly && context.isRoot) await jobManager?.rebuildProjections?.({ principal, root: context.root, owner: instanceTask });
@@ -699,7 +701,7 @@ export function createPeerServer({
       const { tool, args } = buildWakeInvocation({ harness, resumePoint, packet });
       const { task } = await dshCall('bridge_check', { taskId: args.taskId, waitMs: 0 }, 30000);
       if (JSON.parse(row.facts).taskId !== args.taskId || task?.id !== args.taskId ||
-          task.submittedBy !== scope.principal || task.attemptId !== previous || task.sessionId !== resumePoint.sessionId) {
+          task.submittedBy !== scope.principal || task.attemptId !== previous || (task.sessionId ?? null) !== (resumePoint.sessionId ?? null)) {
         throw new PeerPolicyError('STALE_ATTEMPT', 'DSH task no longer matches its parked binding');
       }
       assertWorkspaceAvailable(board, task.workspace?.path ?? task.cwd, 'wake');
@@ -742,13 +744,16 @@ export function createPeerServer({
     } else prompt = buildPeerPreamble(plan) + '\n\n' + prompt;
     const timeoutMs = resumePoint.deadlineAt - now();
     if (timeoutMs <= 0) throw new PeerPolicyError('WAKE_BUDGET_EXHAUSTED', 'Original deadline expired');
-    assertAdmission(board, row.parent_worker_id, built.invocation.cwd);
+    for (const dir of [built.invocation.cwd, ...(resumePoint.addDirs ?? [])]) {
+      assertAdmission(board, row.parent_worker_id, dir);
+    }
     assertOpen();
     const job = await jobManager.start({ ...allocation, plan, invocation: built.invocation, prompt, env: childEnv,
       boardBinding: { ...previousJob.boardBinding, previous }, workspace: previousJob.workspace,
       bridge: previousJob.bridge, cwd: built.invocation.cwd, sessionIdRequested: built.sessionId,
       timeoutMs, title: previousJob.title });
-    if (!job.pid || (!['running','completed'].includes(job.status) && job.exitCode == null && job.signal == null)) {
+    if (!job.pid || ['failed', 'cancelled', 'timed_out', 'lost'].includes(job.status) ||
+        (job.exitCode != null && job.exitCode !== 0) || job.signal != null) {
       throw new PeerPolicyError('WAKE_UNCONFIRMED', 'Peer launch unconfirmed');
     }
     return { attemptId: job.jobId };
@@ -1030,7 +1035,9 @@ export function createPeerServer({
     const pins = configuredState && openBoardReader();
     if (pins) {
       assertAdmission(pins, boardBinding?.parentWorkerId);
-      assertAdmission(pins, priorWorkerId, invocation.cwd);
+      for (const dir of [invocation.cwd, ...(args.addDirs ?? [])]) {
+        assertAdmission(pins, priorWorkerId, dir);
+      }
     }
     assertOpen();
     return jobManager.start({
@@ -1080,7 +1087,12 @@ export function createPeerServer({
       bridge: resolvedBridgeClient ?? NO_BRIDGE,
       stateDir: config.stateDir,
       recordsConfig: config.records,
-      resolveBoardScope: async () => ({ ...await boardReadScope(), rootSession: context.isRoot ? rootSession : null }),
+      resolveBoardScope: async () => {
+        const scope = await boardReadScope();
+        const parent = scope.parentWorkerId;
+        return { ...scope, rootSession: context.isRoot ? rootSession : null,
+          bridgeTaskIds: boardIndex?.dshTasks.all(scope.principal, scope.treeId, parent, parent, parent).map(row => row.id) ?? [] };
+      },
       now,
     });
   }
@@ -1221,38 +1233,46 @@ export function createPeerServer({
       case 'board_status':
       case 'board_events':
       case 'board_capabilities':
-        return readBoard(name, args);
+        return whileOpen(() => readBoard(name, args));
       case 'board_command':
       case 'board_handoff':
-        return whileOpen(() => boardControl(name, args));
       case 'board_receipt':
-        return boardControl(name, args);
+        return whileOpen(() => boardControl(name, args));
       case 'peer_ask': {
         const job = await whileOpen(() => startAsk(args));
         const waitMs = args.waitMs ?? Math.min(limits.maxWaitMs, 55_000);
         return { job: waitMs > 0 ? await jobManager.wait(job.jobId, waitMs) : job };
       }
       case 'peer_check': {
-        await requireReadableJob(args.jobId);
+        await whileOpen(() => requireReadableJob(args.jobId));
         const job = await jobManager.wait(args.jobId, args.waitMs ?? 0);
-        if (args.waitMs > 0) await checkJobScope(job);
+        if (args.waitMs > 0) await whileOpen(() => checkJobScope(job));
         return { job };
       }
       case 'peer_result':
-        await requireReadableJob(args.jobId);
+        await whileOpen(() => requireReadableJob(args.jobId));
         return jobManager.result(args.jobId, { offset: args.offset ?? 0, limit: args.limit ?? 20_000 });
       case 'peer_cancel':
-        await requireReadableJob(args.jobId);
+        await whileOpen(() => requireReadableJob(args.jobId));
         return jobManager.cancel(args.jobId);
       case 'peer_list':
-        await requireReady();
-        return { jobs: await jobManager.list({ limit: args.limit ?? 20 }) };
+        return whileOpen(async () => {
+          await requireReady();
+          let scope = null;
+          if (resolveLineage && resolvedBridgeClient && bridgeEnvValue(env, 'DSH_BRIDGE_DISABLED') !== '1') {
+            scope = await boardReadScope();
+          }
+          const parent = scope?.parentWorkerId;
+          const jobIds = scope && boardIndex
+            ? boardIndex.peerAttempts.all(scope.principal, scope.treeId, parent, parent, parent).map(row => row.id) : [];
+          return { jobs: await jobManager.list({ limit: args.limit ?? 20, jobIds, scope }) };
+        });
       case 'record_closeout':
-        return recordCloseout(args);
+        return whileOpen(() => recordCloseout(args));
       case 'record_list':
-        return recordList(args);
+        return whileOpen(() => recordList(args));
       case 'cleanup_run':
-        return cleanupRun(args);
+        return whileOpen(() => cleanupRun(args));
       default:
         throw new ProtocolError(-32602, `Unknown tool: ${String(name)}`, { code: 'PEER_UNKNOWN_TOOL' });
     }

@@ -279,7 +279,7 @@ test('Codex MCP templates forward the credential and delegation context through 
     for (const key of expected) assert.ok(entry.env_vars.includes(key), `${name} must forward ${key}`);
     assert.equal(Object.keys(entry.env ?? {}).some((key) => /^DSH_MCP_TOKEN$/i.test(key)), false, `${name} must not override an inherited token`);
   }
-  assert.deepEqual(config.mcpServers.dsh_project.args, ['./bin/bridge.mjs']);
+  assert.deepEqual(config.mcpServers.dsh_project.args, ['./bin/bridge.mjs', '--sibling-bound']);
   assert.deepEqual(config.mcpServers.agent_peer.args, ['./bin/peer-mcp.mjs']);
 });
 
@@ -288,7 +288,7 @@ test('Claude root config uses file credentials for both stdio servers without to
   assert.equal(plugin.userConfig.bridge_credential_file.type, 'file');
   assert.equal(plugin.userConfig.bridge_credential_file.required, true);
   assert.equal(plugin.mcpServers.dsh_project.type, 'stdio');
-  assert.deepEqual(plugin.mcpServers.dsh_project.args, ['${CLAUDE_PLUGIN_ROOT}/bin/bridge.mjs']);
+  assert.deepEqual(plugin.mcpServers.dsh_project.args, ['${CLAUDE_PLUGIN_ROOT}/bin/bridge.mjs', '--sibling-bound']);
   for (const entry of Object.values(plugin.mcpServers)) {
     assert.equal(entry.command, '${user_config.node_path}');
     assert.equal(entry.env.DSH_BRIDGE_CREDENTIAL_FILE, '${user_config.bridge_credential_file}');

@@ -59,7 +59,7 @@ const commandSchema = `
   CREATE TABLE session_pins (
     harness TEXT NOT NULL CHECK(harness IN ('codex','claude-code','antigravity','dsh')),
     session_id TEXT NOT NULL, holder TEXT NOT NULL,
-    reason TEXT NOT NULL CHECK(reason IN ('parked','dirty_workspace','cleanup_claim','cleaned')),
+    reason TEXT NOT NULL CHECK(reason IN ('parked','dirty_workspace','active_attempt','cleanup_claim','cleaned')),
     at INTEGER NOT NULL, claim TEXT, CHECK((holder='') = (reason IN ('cleanup_claim','cleaned'))),
     PRIMARY KEY(harness,session_id,holder,reason)
   ) STRICT;

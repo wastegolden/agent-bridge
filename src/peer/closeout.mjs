@@ -211,6 +211,13 @@ export async function closeoutRootTask({
   // Old ledgers and peer-only runs have no Board binding. Opening a Board later
   // does not change their provenance. Bound jobs always require verified scope.
   let scopeRequest;
+  if (parsed.bridgeTaskIds.length) {
+    const scope = await (scopeRequest = resolveBoardScope?.());
+    const visible = new Set(scope?.bridgeTaskIds);
+    if (parsed.bridgeTaskIds.some(id => !visible.has(id))) {
+      throw new PeerPolicyError('BOARD_SCOPE_DENIED', 'Bridge task outside the bound closeout scope');
+    }
+  }
   async function inScope(record) {
     const binding = record.boardBinding;
     const sameTask = (record.rootTask == null || record.rootTask === task) &&

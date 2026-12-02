@@ -45,13 +45,19 @@ export async function carrierSubmissionTicket(address) {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(address);
     let ticket = '';
-    socket.setTimeout(30000, () => socket.destroy(new Error('Board owner timed out')));
+    socket.setTimeout(30000, () => socket.destroy(submissionTicketUnavailable()));
     socket.on('data', chunk => {
       if (ticket.length + chunk.length > 36) socket.destroy(new Error('Invalid Board ticket'));
       else ticket += chunk.toString('ascii');
     });
     socket.on('error', reject);
-    socket.on('end', () => /^[a-f\d-]{36}$/i.test(ticket) ? resolve(ticket) : reject(new Error('Board owner did not issue a submission ticket')));
+    socket.on('end', () => /^[a-f\d-]{36}$/i.test(ticket) ? resolve(ticket) : reject(submissionTicketUnavailable()));
+  });
+}
+
+export function submissionTicketUnavailable() {
+  return Object.assign(new Error('Board owner did not issue a submission ticket. Retry after the sibling peer is ready.'), {
+    code: 'BOARD_TICKET_UNAVAILABLE', retryable: true,
   });
 }
 
@@ -70,7 +76,10 @@ export async function readSubmissionBinding(stateDir, ticket, principal) {
             AND json_extract(facts,'$.bridgeState')='enabled'`).get(principal,binding.treeId,binding.parentWorkerId,binding.parentAttemptId)) return binding;
         } finally { board.close(); }
       }
-    } catch (error) { if (!['ENOENT','ESRCH'].includes(error.code)) throw error; }
+    } catch (error) {
+      if (['ENOENT','ESRCH'].includes(error.code)) throw submissionTicketUnavailable();
+      throw error;
+    }
   }
   throw Object.assign(new Error('DSH submission has no verified Board owner'), { code:'BOARD_SCOPE_DENIED' });
 }

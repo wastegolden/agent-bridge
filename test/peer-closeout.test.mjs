@@ -200,6 +200,7 @@ async function scenario(root, { jobs = [], dossiers = [], texts = [], projectDir
   const jobsManager = makeJobs(jobRecords, results);
   const bridgeClient = makeBridge({ dossiers: dossierMap, texts: textsMap });
   const base = {
+    resolveBoardScope: () => ({ bridgeTaskIds: [...dossierMap.keys()] }),
     input: { title: 'Task one', outcome: 'accepted', conclusion: 'Everything passed.', ...input },
     rootTask: ROOT_TASK,
     context: { self: 'codex', chain: ['codex'], root: 'codex' },

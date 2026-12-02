@@ -7082,6 +7082,12 @@ export class DshAdapter {
     return jsonSafe(this.#orphans)
   }
 
+  /** Query the host's committed archive set, including changes made outside this adapter. */
+  sessionArchiveStatus(sessionId) {
+    const ids = contained(() => this.#service('workspaceRegistry')?.archivedSessionIds, () => null)
+    return Array.isArray(ids) ? ids.includes(sessionId) : null
+  }
+
   /**
    * UI-archive an owned, settled session (lifecycle contract 20260925.2).
    *

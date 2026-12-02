@@ -107,7 +107,9 @@ export function projectDshTask(store, task) {
         transition(tx,w,'running','adopted/' + pending.deliveryId);
         for (const commandId of pending.ids) receipt(tx,commandId,'acknowledged',null,task.attemptId);
       } else {
-        if ((terminal && task.dispatchPending === false) || task.status === 'unknown' || (task.project?.control?.resume?.requestId === pending.deliveryId &&
+        const isCurrentAttempt = task.attemptId !== pending.previous || f.resumePoint.neverDispatched;
+        if ((isCurrentAttempt && ((terminal && task.dispatchPending === false) || task.status === 'unknown')) ||
+            (task.project?.control?.resume?.requestId === pending.deliveryId &&
             task.project.control.resume.outcome === 'refused')) {
           transition(tx,w,'unknown','undelivered/' + pending.deliveryId);
           for (const commandId of pending.ids) receipt(tx,commandId,'unknown','WAKE_UNCONFIRMED');
@@ -365,7 +367,7 @@ function projectAttempt(store, index, record) {
   if (workspace && (record.endedAt != null || !record.stdoutBytes)) {
     workspace.sharedCwdUnknownAuthor ||= index.shared({ workerId: id, facts: sample });
   }
-  sample.missingEvidence = [...(record.status === 'lost' ? ['owner'] : []), ...workspaceEvidence(workspace)];
+  sample.missingEvidence = [...(record.missingEvidence ?? []), ...(record.status === 'lost' ? ['owner'] : []), ...workspaceEvidence(workspace)];
   if (!store.db.prepare('SELECT 1 FROM workers WHERE worker_id=?').get(id)) {
     store.upsertWorker({ ...b, workerId: id, harness: record.target, attemptId: record.jobId, controlRev: 0,
       state: 'ready', facts: { ...sample, parkedReason: null, pendingCommands: [], resumePoint: b.resumePoint,

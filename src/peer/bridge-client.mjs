@@ -220,8 +220,8 @@ export function createBridgeClient({
   }
 
   /** The closeout dossier of one owned bridge task. */
-  async function dossier(taskId) {
-    return call('bridge_dossier', { taskId });
+  async function dossier(taskId, { archiveStatusForSession } = {}) {
+    return call('bridge_dossier', { taskId, archiveStatusForSession });
   }
 
   /**

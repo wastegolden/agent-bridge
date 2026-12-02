@@ -292,7 +292,7 @@ function hostFragment(layout, includeLegacy, boardStateDir) {
     { id: 'operator', tokenFile: slash(layout.tokenFiles.operator), admin: true },
   ];
   if (includeLegacy) controllers.push({ id: 'legacy', tokenFile: slash(layout.legacyTokenFile), admin: true });
-  return { controllers, boardStateDir, identityMigrationBackupDirectory: slash(layout.migrationBackupDirectory) };
+  return { controllers, boardStateDir, boardSubmissionMode: 'sibling', identityMigrationBackupDirectory: slash(layout.migrationBackupDirectory) };
 }
 
 async function readExistingPeerFiles(layout) {
@@ -416,7 +416,7 @@ function codexMcpValue(template, config, pluginDir, codexPeerConfig) {
   desired.mcpServers.dsh_project = {
     ...template.mcpServers.dsh_project,
     command: slash(config.nodePath),
-    args: [slash(path.join(pluginDir, 'bin', 'bridge.mjs'))],
+    args: [slash(path.join(pluginDir, 'bin', 'bridge.mjs')), ...template.mcpServers.dsh_project.args.slice(1)],
   };
   desired.mcpServers.agent_peer = {
     ...template.mcpServers.agent_peer,
@@ -473,7 +473,7 @@ function antigravityMcpValue(template, config, pluginDir, antigravityPeerConfig,
   desired.mcpServers.dsh_project = {
     ...template.mcpServers.dsh_project,
     command: slash(config.nodePath),
-    args: [slash(path.join(pluginDir, 'bin', 'bridge.mjs'))],
+    args: [slash(path.join(pluginDir, 'bin', 'bridge.mjs')), ...template.mcpServers.dsh_project.args.slice(1)],
   };
   desired.mcpServers.agent_peer = {
     ...template.mcpServers.agent_peer,
@@ -774,14 +774,17 @@ export async function deploy(options = {}) {
         await mkdir(config.codexPluginDir, { recursive: true });
         await writeJson(codexMcp, {
           mcpServers: {
-            dsh_project: { url: config.bridgeUrl, bearer_token_env_var: 'DSH_MCP_TOKEN', tool_timeout_sec: 75, default_tools_approval_mode: 'approve' },
+            dsh_project: { command: slash(config.nodePath), args: [slash(path.join(pluginDir, 'bin', 'bridge.mjs')), '--sibling-bound'],
+              env: { DSH_BRIDGE_URL: config.bridgeUrl, ...(config.credentialFile ? { DSH_BRIDGE_CREDENTIAL_FILE: slash(config.credentialFile) } : {}) },
+              env_vars: ['CODEX_THREAD_ID', 'DSH_MCP_TOKEN', 'DSH_BRIDGE_DELEGATED', 'DSH_BRIDGE_DISABLED', 'AGENT_BRIDGE_CHAIN', 'AGENT_BRIDGE_ROOT_TASK'],
+              tool_timeout_sec: 75, default_tools_approval_mode: 'approve' },
             agent_peer: {
               command: slash(config.nodePath),
               args: [slash(path.join(pluginDir, 'bin', 'peer-mcp.mjs'))],
               tool_timeout_sec: 75,
               default_tools_approval_mode: 'approve',
               env: { AGENT_BRIDGE_SELF: 'codex', AGENT_PEER_CONFIG: slash(peerConfigPath) },
-              env_vars: ['AGENT_BRIDGE_CHAIN', 'AGENT_BRIDGE_MAX_DEPTH', 'AGENT_BRIDGE_MAX_DELEGATE_DEPTH', 'AGENT_BRIDGE_ROOT_TASK'],
+              env_vars: ['CODEX_THREAD_ID', 'AGENT_BRIDGE_CHAIN', 'AGENT_BRIDGE_MAX_DEPTH', 'AGENT_BRIDGE_MAX_DELEGATE_DEPTH', 'AGENT_BRIDGE_ROOT_TASK'],
             },
           },
         });

@@ -7,6 +7,7 @@ import { normalizePeerConfig } from '../../src/peer/config.mjs';
 
 // Independent peer server with a controllable CLI. The test kills this process
 // while it owns both claimed and unclaimed work in a shared Board.
+if (process.argv.length === 2) process.exit(0); // node --test discovers this fixture without a parent request.
 const { stateDir, cwd, ancestor, parentTimeOrigin } = JSON.parse(process.argv[2]);
 const env = { AGENT_BRIDGE_SELF: 'antigravity' };
 const children = [];

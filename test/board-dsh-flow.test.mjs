@@ -36,7 +36,7 @@ async function until(read, predicate, timeoutMs = 6000) {
 
 // Real carrier, local HTTP handler, scheduler and SQLite stores. The adapter controls
 // when a DSH round returns its dispatch receipt and when its model turn finishes.
-async function fixture(t, { waitForInitialReceipt = false, loseResumeResponse = false } = {}) {
+async function fixture(t, { waitForInitialReceipt = false, loseResumeResponse = false, boardSubmissionMode = 'sibling' } = {}) {
   const cwd = makeTestDir('board-dsh-flow'), stateDir = path.join(cwd, 'peer');
   const store = new TaskStore({ directory: path.join(cwd, 'dsh'), ownerId: 'test-host' });
   const ledger = new HostReservationLedger({ limit: 4, id: 'board-flow' });
@@ -61,7 +61,7 @@ async function fixture(t, { waitForInitialReceipt = false, loseResumeResponse = 
   const token = 'board-dsh-flow-test-token-0123456789', tokenFile = path.join(cwd, 'test.token');
   await writeFile(tokenFile, token);
   const registry = loadControllerRegistry([{ id: 'alice', tokenFile, admin: false }]);
-  const handler = createMcpHandler(service, { registry }), lostResponses = [];
+  const handler = createMcpHandler(service, { registry, boardSubmissionMode }), lostResponses = [];
   const httpServer = http.createServer((req, res) => {
     if (loseResumeResponse) {
       const end = res.end.bind(res);
@@ -134,7 +134,7 @@ test('sibling stdio entry points bind bridge_submit through verified process lin
     AGENT_BRIDGE_SELF: 'codex', AGENT_PEER_CONFIG: configPath };
   const processes = [];
   function stdio(script) {
-    const child = spawn(process.execPath, [path.resolve(import.meta.dirname, '../bin', script)], {
+    const child = spawn(process.execPath, [path.resolve(import.meta.dirname, '../bin', script), ...(script === 'bridge.mjs' ? ['--sibling-bound'] : [])], {
       env, cwd: f.cwd, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     const exited = once(child, 'close'), replies = new Map();
     processes.push({ child, exited });
@@ -148,19 +148,23 @@ test('sibling stdio entry points bind bridge_submit through verified process lin
       const id = ++next;
       child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
       const reply = await until(() => replies.get(id), Boolean, 35000);
-      if (reply.error) throw Object.assign(new Error(reply.error.message), { code: reply.error.code });
+      if (reply.error) throw Object.assign(new Error(reply.error.message), { code: reply.error.code, data: reply.error.data });
       assert.ok(reply.result && !reply.result.isError, JSON.stringify({ reply, diagnostic }));
       return reply.result.structuredContent ?? reply.result;
     };
   }
   try {
-    const peer = stdio('peer-mcp.mjs'), carrier = stdio('bridge.mjs');
+    const carrier = stdio('bridge.mjs');
     const init = { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fixture', version: '1' } };
-    await Promise.all([peer('initialize', init), carrier('initialize', init)]);
+    await carrier('initialize', init);
+    const submit = () => carrier('tools/call', { name: 'bridge_submit', arguments: { packet: f.packet({}, 'stdio') } });
+    await assert.rejects(submit(), { code: -32000, data: { code: 'BOARD_TICKET_UNAVAILABLE', retryable: true } });
+    assert.equal(f.store.list().length, 0);
+    const peer = stdio('peer-mcp.mjs');
+    await peer('initialize', init);
     assert.ok((await peer('tools/list', {})).tools.some(tool => tool.name === 'board_status'));
     assert.ok((await carrier('tools/list', {})).tools.some(tool => tool.name === 'bridge_submit'));
     const capabilities = await peer('tools/call', { name: 'peer_capabilities', arguments: {} });
-    const submit = () => carrier('tools/call', { name: 'bridge_submit', arguments: { packet: f.packet({}, 'stdio') } });
     if (lacksProcessTableAccess()) {
       assert.equal(capabilities.contextError?.code, 'PEER_LINEAGE_UNAVAILABLE');
       await assert.rejects(submit(), { code: -32000, message: /Board owner did not issue a submission ticket/ });
@@ -180,6 +184,28 @@ test('sibling stdio entry points bind bridge_submit through verified process lin
       try { assert.equal((await exited)[0], 0); }
       finally { clearTimeout(timer); }
     }));
+  }
+});
+
+test('host deployment mode gates submissions without a sibling ticket', async t => {
+  for (const boardSubmissionMode of ['sibling', 'standalone']) {
+    const f = await fixture(t, { boardSubmissionMode });
+    let reply;
+    const standalone = createCarrier({ env: { DSH_BRIDGE_CREDENTIAL_FILE: f.tokenFile }, endpoint: f.endpoint,
+      watchdogEnabled: false, stdout: { write: text => { reply = JSON.parse(text); } } });
+    await standalone.handleLine(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call',
+      params: { name: 'bridge_submit', arguments: { packet: f.packet({}, 'no-ticket') } } }));
+    await standalone.close();
+    if (boardSubmissionMode === 'sibling') {
+      const error = JSON.parse(reply.result.content[0].text);
+      assert.equal(error.code, 'BOARD_TICKET_UNAVAILABLE');
+      assert.equal(error.retryable, true);
+      assert.equal(f.store.list().length, 0);
+    } else {
+      const task = f.store.get(reply.result.structuredContent.id);
+      assert.match(task.boardBinding.treeId, /^dsh-/);
+      assert.equal(task.boardBinding.parentWorkerId, null);
+    }
   }
 });
 

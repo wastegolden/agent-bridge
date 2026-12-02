@@ -3,7 +3,8 @@
     "dsh_project": {
       "command": "node",
       "args": [
-        "./bin/bridge.mjs"
+        "./bin/bridge.mjs",
+        "--sibling-bound"
       ],
       "env": {
         "DSH_BRIDGE_URL": "http://127.0.0.1:3080/mcp/codex-bridge-v1",

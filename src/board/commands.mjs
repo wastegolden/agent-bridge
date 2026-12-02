@@ -3,7 +3,7 @@ const allowedStates = new Map([
   ['preempt', ['running', 'parking']], ['wake', ['parked']],
 ]);
 const text = value => typeof value === 'string' && value.length > 0;
-const pinReasons = ['parked', 'dirty_workspace'];
+const pinReasons = ['parked', 'dirty_workspace', 'active_attempt'];
 export const COMMAND_CLAIM_LIMIT = 20;
 
 function reject(code, status, message) {
@@ -207,7 +207,7 @@ export function sessionCleanupReasons(db, { harness, sessionId }) {
   return db.prepare(`SELECT reason FROM session_pins WHERE harness=? AND session_id=?
     UNION SELECT 'active_attempt' FROM workers WHERE harness=? AND harness<>'dsh'
       AND state IN ('wake_pending','running','parking','unknown')
-      AND json_extract(facts,'$.resumePoint.pinId')=?
+      AND ? IN (json_extract(facts,'$.resumePoint.pinId'),json_extract(facts,'$.sessionId'))
     ORDER BY reason`).all(harness, sessionId, harness, sessionId).map(row => row.reason);
 }
 
