@@ -387,7 +387,7 @@ test('mcp handshake, catalog and strict JSON-RPC envelopes', async () => {
     const init = await server.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
     assert.equal(init.result.serverInfo.name, 'agent-peer');
     const list = await server.handle({ jsonrpc: '2.0', id: 'two', method: 'tools/list' });
-    assert.deepEqual(list.result.tools.map((t) => t.name), ['peer_capabilities', 'peer_ask', 'peer_check', 'peer_result', 'peer_cancel', 'peer_list', 'record_closeout', 'record_list', 'cleanup_run']);
+    assert.deepEqual(list.result.tools.map((t) => t.name), ['peer_capabilities', 'peer_ask', 'peer_check', 'peer_result', 'peer_cancel', 'peer_list', 'board_status', 'board_events', 'board_capabilities', 'record_closeout', 'record_list', 'cleanup_run']);
     assert.equal(list.id, 'two');
     assert.equal(await server.handle({ jsonrpc: '2.0', method: 'notifications/initialized' }), null);
     assert.equal((await server.handle({ jsonrpc: '2.0', id: null, method: 'ping' })).error.code, -32600);
@@ -789,7 +789,7 @@ test('bin/peer-mcp.mjs speaks MCP over real stdio and exits when stdin closes', 
     assert.equal(await exited, 0);
     assert.equal(replies.find((r) => r.id === 1).result.serverInfo.name, 'agent-peer');
     assert.equal(replies.find((r) => r.id === null).error.code, -32700);
-    assert.equal(replies.find((r) => r.id === 2).result.tools.length, 9);
+    assert.equal(replies.find((r) => r.id === 2).result.tools.length, 12);
     const caps = replies.find((r) => r.id === 3).result.structuredContent;
     assert.equal(caps.self, 'claude-code');
     assert.equal(caps.isRootController, true);

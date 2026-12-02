@@ -23,6 +23,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 
 import { stripBridgeCredentials } from '../bridge-credentials.mjs';
+import { observePeerLine, sampleWorkspace } from '../board/observe.mjs';
 import { PeerPolicyError } from './chain.mjs';
 import { createAntigravityOutputParser, formatAntigravityInput, parsePeerOutput } from './cli.mjs';
 import { clearActive, readProcessTable, recordActive } from './lineage.mjs';
@@ -143,6 +144,7 @@ export function createPeerJobs({
   lineage = true,
   logger = () => {},
   onSettled = null,
+  onProgress = null,
 } = {}) {
   if (typeof stateDir !== 'string' || !path.isAbsolute(stateDir)) throw new PeerPolicyError('PEER_CONFIG_INVALID', 'stateDir must be absolute', { field: 'stateDir' });
   const jobsDir = path.join(stateDir, 'jobs');
@@ -152,6 +154,28 @@ export function createPeerJobs({
 
   const dirOf = (jobId) => path.join(jobsDir, jobId);
   const snapshot = (record) => JSON.parse(JSON.stringify(record));
+
+  async function project(record) {
+    if (!onProgress || !record.boardBinding) return;
+    try { await onProgress(snapshot(record)); }
+    catch (error) { logger({ phase: 'board-progress', jobId: record.jobId, code: error.code ?? 'BOARD_UNAVAILABLE' }); }
+  }
+
+  // At most one timer and one in-flight progress write per job. Byte handlers only
+  // update memory. A slow disk catches up to the newest snapshot on the next flush.
+  function scheduleProgress(entry) {
+    entry.progressDirty = true;
+    if (entry.progressTimer || entry.progressBusy || entry.settled) return;
+    entry.progressTimer = setTimeout(async () => {
+      entry.progressTimer = null;
+      entry.progressBusy = true;
+      entry.progressDirty = false;
+      await Promise.all([project(entry.record), persist(entry)]);
+      entry.progressBusy = false;
+      if (entry.progressDirty) scheduleProgress(entry);
+    }, 100);
+    entry.progressTimer.unref?.();
+  }
 
   function assertJobId(jobId) {
     if (typeof jobId !== 'string' || !JOB_ID_RE.test(jobId)) throw new PeerPolicyError('PEER_ARGS_INVALID', 'unknown jobId format', { field: 'jobId' });
@@ -191,8 +215,10 @@ export function createPeerJobs({
     }
     record.status = 'lost';
     record.endedAt = now();
+    record.lastHostEventAt = record.endedAt;
     record.errors = [...(record.errors ?? []), 'the peer server that owned this job stopped before its outcome was recorded; the outcome is unknown and it was not re-run'];
     await writeJsonAtomic(path.join(dirOf(record.jobId), 'job.json'), record);
+    await project(record);
     return record;
   }
 
@@ -219,8 +245,9 @@ export function createPeerJobs({
         for (const jobId of await listIds()) {
           try {
             const before = await readDisk(jobId);
+            const wasActive = ACTIVE_JOB_STATES.includes(before.status);
             const after = await reconcile(before);
-            if (after.status === 'lost' && ACTIVE_JOB_STATES.includes(before.status)) lost += 1;
+            if (wasActive && after.status === 'lost') lost += 1;
           } catch {
             // unreadable job directories are skipped
           }
@@ -250,7 +277,10 @@ export function createPeerJobs({
     if (entry.settled) return;
     entry.settled = true;
     clearTimeout(entry.timer);
+    clearTimeout(entry.progressTimer);
     const record = entry.record;
+    record.lastHostEventAt = now();
+    const endedAt = record.lastHostEventAt;
     let lastMessage = null;
     if (record.target === 'codex') {
       try {
@@ -263,20 +293,20 @@ export function createPeerJobs({
       ?? parsePeerOutput(record.target, Buffer.concat(entry.stdoutChunks).toString('utf8'), lastMessage);
     const stderrText = Buffer.concat(entry.stderrChunks).toString('utf8');
     Object.assign(record, {
-      endedAt: now(),
+      endedAt,
       sessionId: parsed.sessionId ?? record.sessionId,
       usage: parsed.usage ?? null,
       costUsd: parsed.costUsd ?? null,
       errors: [...record.errors, ...parsed.errors],
       finalMessageChars: parsed.finalMessage?.length ?? 0,
-      stdoutBytes: entry.stdoutBytes,
-      stderrBytes: entry.stderrBytes,
       stderrTail: stderrText.slice(-MAX_STDERR_TAIL),
       ...patch,
     });
     if (record.status === 'cancelling') record.status = 'cancelled';
     else if (record.status === 'timing_out') record.status = 'timed_out';
     else if (record.status === 'running') record.status = record.exitCode === 0 && parsed.ok ? 'completed' : 'failed';
+    if (record.boardBinding) record.workspace = await sampleWorkspace(record.cwd, record.workspace);
+    const finalProjection = project(record);
     try {
       await writeJsonAtomic(path.join(dirOf(record.jobId), 'result.json'), {
         jobId: record.jobId,
@@ -290,7 +320,7 @@ export function createPeerJobs({
     } catch (error) {
       logger({ phase: 'result', jobId: record.jobId, code: error?.code ?? 'E_PERSIST' });
     }
-    await persist(entry);
+    await Promise.all([finalProjection, persist(entry)]);
     if (lineage) {
       await entry.ledgerWrite;
       await clearActive(stateDir, record.pid).catch(() => undefined);
@@ -345,6 +375,8 @@ export function createPeerJobs({
     prompt,
     env,
     bridge = null,
+    boardBinding = null,
+    workspace = null,
     timeoutMs,
     title = null,
     cwd,
@@ -378,6 +410,14 @@ export function createPeerJobs({
         depth: plan.depth,
         rootTask: plan.rootTask,
         cwd,
+        ...(boardBinding ? { boardBinding, workspace } : {}),
+        stdoutBytes: 0,
+        stderrBytes: 0,
+        liveSteps: plan.target !== 'claude-code',
+        lastHostEventAt: startedAt,
+        lastVerifiableStep: null,
+        stepSequence: 0,
+        workerClaim: null,
         readOnly: invocation.readOnly,
         ...(typeof webSearch === 'boolean' ? { webSearch } : {}),
         // Public bridge status only; the credential stays exclusively in child env.
@@ -410,8 +450,6 @@ export function createPeerJobs({
         stdoutChunks: [],
         antigravityParser: plan.target === 'antigravity' ? createAntigravityOutputParser() : null,
         stderrChunks: [],
-        stdoutBytes: 0,
-        stderrBytes: 0,
         settled: false,
         timer: null,
         persistChain: Promise.resolve(),
@@ -446,17 +484,25 @@ export function createPeerJobs({
     record.pid = child.pid ?? null;
     // Every listener is attached synchronously after spawn, before any await, so an
     // early exit or error can never be emitted with nobody listening.
-    if (entry.antigravityParser && child.stdout) {
-      // The terminal result can follow many MiB of progress events.
-      createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', entry.antigravityParser.acceptLine);
+    if (record.liveSteps && child.stdout) {
+      createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', line => {
+        entry.antigravityParser?.acceptLine(line);
+        const frame = observePeerLine(record.target, line, now());
+        if (frame) Object.assign(record, frame);
+        if (frame?.lastVerifiableStep) record.stepSequence++;
+      });
     }
     child.stdout?.on('data', (chunk) => {
-      entry.stdoutBytes += chunk.length;
+      record.stdoutBytes = Math.min(Number.MAX_SAFE_INTEGER, record.stdoutBytes + Buffer.byteLength(chunk));
+      record.lastHostEventAt = now();
+      scheduleProgress(entry);
       if (!entry.stdoutFile.destroyed) entry.stdoutFile.write(chunk);
-      if (!entry.antigravityParser && entry.stdoutBytes <= MAX_PARSE_BYTES) entry.stdoutChunks.push(chunk);
+      if (!entry.antigravityParser && record.stdoutBytes <= MAX_PARSE_BYTES) entry.stdoutChunks.push(chunk);
     });
     child.stderr?.on('data', (chunk) => {
-      entry.stderrBytes += chunk.length;
+      record.stderrBytes = Math.min(Number.MAX_SAFE_INTEGER, record.stderrBytes + Buffer.byteLength(chunk));
+      record.lastHostEventAt = now();
+      scheduleProgress(entry);
       if (!entry.stderrFile.destroyed) entry.stderrFile.write(chunk);
       entry.stderrChunks.push(chunk);
       let total = entry.stderrChunks.reduce((sum, item) => sum + item.length, 0);
@@ -471,6 +517,7 @@ export function createPeerJobs({
       void settle(entry, { exitCode: code, signal: signal ?? null });
     });
     child.stdin?.on('error', () => undefined);
+    const initialProjection = project(record);
     const stdinPayload = invocation.inputFormat === 'stream-json' ? formatAntigravityInput(prompt) : prompt;
     child.stdin?.end(stdinPayload, 'utf8');
     if (lineage && record.pid) {
@@ -487,7 +534,7 @@ export function createPeerJobs({
       void requestKill(entry, 'timeout');
     }, Math.min(timeoutMs, MAX_TIMER_MS));
     entry.timer.unref?.();
-    await entry.ledgerWrite;
+    await Promise.all([entry.ledgerWrite, initialProjection]);
     await persist(entry);
     logger({ phase: 'start', jobId, target: plan.target, mode: plan.mode });
     return snapshot(record);

@@ -217,7 +217,7 @@ export async function findLedgerAncestor({ stateDir, pid = process.pid, table, r
  * Returns the environment the server should read its chain context from.
  */
 export function applyLineage(env, ancestor) {
-  if (!ancestor) return { env, source: 'environment' };
+  if (!ancestor) return { env, source: 'environment', ancestorJobId: null };
   const self = env.AGENT_BRIDGE_SELF;
   if (self !== ancestor.target) {
     throw new PeerPolicyError('PEER_CHAIN_INVALID', `this server runs inside a "${ancestor.target}" peer job but is configured as "${self}"`, { field: 'AGENT_BRIDGE_SELF' });
@@ -235,5 +235,5 @@ export function applyLineage(env, ancestor) {
     }
     next.AGENT_BRIDGE_ROOT_TASK = ancestor.rootTask;
   }
-  return { env: next, source: inherited === '' ? 'ledger' : 'environment+ledger' };
+  return { env: next, source: inherited === '' ? 'ledger' : 'environment+ledger', ancestorJobId: ancestor.jobId ?? null };
 }

@@ -441,7 +441,7 @@ test('a read-only claude-code peer runs with --no-session-persistence and cannot
 
 test('the record tools are advertised in the catalog and validate their arguments', async () => {
   await withPeer({}, async ({ server }) => {
-    assert.deepEqual(server.tools.map((tool) => tool.name), ['peer_capabilities', 'peer_ask', 'peer_check', 'peer_result', 'peer_cancel', 'peer_list', 'record_closeout', 'record_list', 'cleanup_run']);
+    assert.deepEqual(server.tools.map((tool) => tool.name), ['peer_capabilities', 'peer_ask', 'peer_check', 'peer_result', 'peer_cancel', 'peer_list', 'board_status', 'board_events', 'board_capabilities', 'record_closeout', 'record_list', 'cleanup_run']);
     const closeout = server.tools.find((tool) => tool.name === 'record_closeout');
     assert.deepEqual(closeout.inputSchema.required, ['title', 'outcome', 'conclusion']);
     assert.deepEqual(closeout.inputSchema.properties.outcome.enum, ['accepted', 'failed', 'disputed', 'unresolved']);

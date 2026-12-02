@@ -30,12 +30,15 @@ import { randomUUID } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
 
-import { createBridgeClient } from './bridge-client.mjs';
+import { BoardObservationIndex, createBoardWriter, observeDshEvents, sampleWorkspace, summarizeDshEvents, workspaceEvidence } from '../board/observe.mjs';
+import { BoardStore } from '../board/store.mjs';
+import { bridgeEnvValue, bridgeViaHeaders, resolveBridgeCredential } from '../bridge-credentials.mjs';
+import { createBridgeClient, isLocalBridgeUrl } from './bridge-client.mjs';
 import { ENV_KEYS, PEER_MODES, PEER_TARGETS, PeerPolicyError, buildPeerPreamble, formatChain, planPeerCall, readChainContext } from './chain.mjs';
 import { EFFORT_RE, MODEL_RE, SESSION_ID_RE, buildInvocation, childEnvironment, effortChoices } from './cli.mjs';
 import { CLOSEOUT_OUTCOMES, closeoutRootTask } from './closeout.mjs';
 import { createCodexThreadClient } from './codex-threads.mjs';
-import { createPeerJobs } from './jobs.mjs';
+import { createPeerJobs, isProcessAlive } from './jobs.mjs';
 import { readIndex } from './records.mjs';
 import { sweepRecords } from './sweeper.mjs';
 
@@ -80,6 +83,7 @@ const tool = (name, description, properties, required = []) => ({
 });
 
 export function peerTools(limits) {
+  const workerIds = { type: 'array', items: { type: 'string', pattern: '^.+$' }, description: 'Visible worker IDs to select.' };
   const jobId = str('Peer job id returned by peer_ask.', { pattern: JOB_ID_PATTERN });
   const rootTask = str('Root controller only: task label carried down the chain. Omitted, this server instance (one controller session) uses its own label. Peer sessions can only be continued under the same root task.', { pattern: ROOT_TASK_PATTERN });
   const peerJobIds = { type: 'array', items: { type: 'string', pattern: JOB_ID_PATTERN }, description: 'Peer job ids of THIS root task to close out.' };
@@ -109,6 +113,13 @@ export function peerTools(limits) {
     tool('peer_result', "Read a finished peer job's final answer in slices. The answer is the peer's claim, not evidence: verify it. outcomeUnknown:true means no answer was recorded.", { jobId, offset: int('Start offset.', { minimum: 0 }), limit: int('Slice size.', { minimum: 1, maximum: 200_000 }) }, ['jobId']),
     tool('peer_cancel', 'Request a stop of a running peer job and its process tree. The job becomes cancelled only once the process has exited.', { jobId }, ['jobId']),
     tool('peer_list', 'List recent peer jobs, newest first.', { limit: int('Maximum jobs.', { minimum: 1, maximum: 200 }) }),
+    ...[
+      tool('board_status', 'Read visible worker observations and sample their Git workspaces.', { workerIds }),
+      tool('board_events', 'Read a page of visible host events.', { workerIds,
+        after: int('Exclusive event cursor.', { minimum: 0 }), limit: int('Maximum events.', { minimum: 1 }) }),
+      tool('board_capabilities', 'Read the capabilities of one visible worker.',
+        { targetWorkerId: str('Visible worker ID.', { minLength: 1 }) }, ['targetWorkerId']),
+    ].map(spec => ({ ...spec, annotations: { readOnlyHint: true } })),
     tool(
       'record_closeout',
       'Close out ONE root task: write its durable Markdown record from the STORED data (never summarised by a model) and append one index event, so its raw sessions may later be swept. Every listed peer job must be finished and every bridge task settled and acknowledged, otherwise the call is refused and nothing is written. A repeated identical closeout is a no-op.',
@@ -216,6 +227,8 @@ export function createPeerServer({
   statImpl = stat,
   codexThreadsFactory,
   bridgeClient,
+  taskStore = null,
+  fetchImpl = globalThis.fetch,
   now = () => Date.now(),
   startSweepTimer = true,
   logger = defaultLogger,
@@ -223,6 +236,19 @@ export function createPeerServer({
   const log = typeof logger === 'function' ? logger : defaultLogger;
   const limits = config?.limits ?? { maxPromptChars: 200_000, maxTimeoutMs: 4 * 60 * 60_000, maxWaitMs: 55_000, timeoutMs: 30 * 60_000, maxConcurrentJobs: 3 };
   const tools = peerTools(limits);
+  const stateDir = config?.stateDir;
+  const configuredState = typeof stateDir === 'string' && path.isAbsolute(stateDir);
+  let board, boardIndex, boardWriter, boardError;
+  function openBoard() {
+    if (!configuredState || boardIndex || boardError) return;
+    try {
+      board = new BoardStore({ stateDir, now });
+      boardIndex = new BoardObservationIndex(stateDir);
+    } catch (error) {
+      boardError = error;
+      log({ phase: 'board-open', code: error.code ?? 'BOARD_UNAVAILABLE' });
+    }
+  }
 
   // Both clients are created once, for the life of this server. A client that cannot be
   // built degrades to null (the tools that need it then refuse) instead of failing the
@@ -280,15 +306,25 @@ export function createPeerServer({
     }
   }
 
-  const jobManager = jobs ?? (config
+  const jobManager = jobs ?? (configuredState
     ? (typeof jobsFactory === 'function' ? jobsFactory : createPeerJobs)({
       stateDir: config.stateDir,
       maxConcurrent: limits.maxConcurrentJobs,
       onSettled: organizeSettledJob,
+      onProgress: record => {
+        openBoard();
+        if (!boardIndex) return;
+        boardWriter ??= createBoardWriter(stateDir);
+        return boardWriter.project(record);
+      },
     })
     : null);
   // One MCP server process serves one controller session: its default root task label.
   const instanceTask = `session-${randomUUID()}`;
+  let boundPrincipal = null;
+  let boardRootTask = null;
+  const gitSamples = new Map();
+  const dshPages = new Map();
   let contextPromise = null;
   /** In-flight retention sweep (timer ticks and cleanup_run never overlap). */
   let sweepInFlight = null;
@@ -301,9 +337,10 @@ export function createPeerServer({
       contextPromise = (async () => {
         let effectiveEnv = env;
         let source = 'environment';
+        let ancestorJobId = null;
         if (resolveLineage) {
           try {
-            ({ env: effectiveEnv, source } = await resolveLineage(env));
+            ({ env: effectiveEnv, source, ancestorJobId = null } = await resolveLineage(env));
           } catch (error) {
             // Without a verified lineage, a process that claims to be a root controller
             // cannot be distinguished from a callee whose chain was filtered away. A
@@ -317,7 +354,7 @@ export function createPeerServer({
           }
         }
         try {
-          return { context: readChainContext(effectiveEnv), error: null, source };
+          return { context: readChainContext(effectiveEnv), error: null, source, ancestorJobId, effectiveEnv };
         } catch (error) {
           return { context: null, error, source };
         }
@@ -331,6 +368,121 @@ export function createPeerServer({
     if (error) throw error;
     if (!config || !jobManager) throw configError ?? new PeerPolicyError('PEER_CONFIG_INVALID', 'peer config is not loaded');
     return context;
+  }
+
+  async function boardScope(verifiedPrincipal = null) {
+    if (bridgeEnvValue(env, 'DSH_BRIDGE_DISABLED') === '1') throw new PeerPolicyError('BOARD_DISABLED', 'Board observation is disabled');
+    const { context, source, ancestorJobId } = await resolveContext();
+    if (!resolveLineage || !context || (context.isRoot
+      ? source !== 'environment' || bridgeEnvValue(env, 'DSH_BRIDGE_DELEGATED') === '1'
+      : !ancestorJobId || !['ledger', 'environment+ledger'].includes(source))) {
+      throw new PeerPolicyError('BOARD_SCOPE_DENIED', 'Verified process lineage is required');
+    }
+    openBoard();
+    if (!boardIndex) throw boardError ?? new PeerPolicyError('BOARD_UNAVAILABLE', 'Board storage is unavailable');
+    let principal = verifiedPrincipal;
+    if (!principal) {
+      try { principal = (await resolvedBridgeClient?.controllerIdentity())?.self; }
+      catch { throw new PeerPolicyError('BOARD_SCOPE_DENIED', 'Could not verify the controller identity'); }
+    }
+    if (!principal || (boundPrincipal && principal !== boundPrincipal)) {
+      throw new PeerPolicyError('BOARD_SCOPE_DENIED', 'Board controller identity is unbound or changed');
+    }
+    let treeId = instanceTask;
+    let rootTask = boardRootTask ?? instanceTask;
+    if (!context.isRoot) {
+      const binding = boardIndex.delegate.get(principal, ancestorJobId, context.self);
+      if (!binding) throw new PeerPolicyError('BOARD_SCOPE_DENIED', 'Delegate has no active Board binding');
+      ({ treeId, rootTask } = binding);
+    }
+    boundPrincipal = principal;
+    return { principal, treeId, rootTask, parentWorkerId: ancestorJobId };
+  }
+
+  async function readBoard(name, args) {
+    const scope = await boardScope();
+    let selected = args.workerIds ?? null;
+    if (scope.parentWorkerId !== null) {
+      const self = scope.parentWorkerId;
+      const visible = boardIndex.visible.all(scope.principal, scope.treeId, self, self).map(row => row.id);
+      if ((args.targetWorkerId && !visible.includes(args.targetWorkerId)) || selected?.some(id => !visible.includes(id))) {
+        throw new PeerPolicyError('BOARD_SCOPE_DENIED', 'Worker is outside this delegate scope');
+      }
+      selected ??= visible;
+    }
+    if (name === 'board_capabilities') return board.getWorkerCapabilities({ ...scope, workerId: args.targetWorkerId });
+    if (name === 'board_events') return board.getEvents({ ...scope, ...args, workerIds: selected });
+    const snapshot = board.getSnapshot({ ...scope, workerIds: selected });
+    await Promise.all(snapshot.workers.map(async worker => {
+      const facts = worker.facts;
+      if (worker.state === 'running' && facts.ownerPid && !isProcessAlive(facts.ownerPid)) {
+        worker.state = 'unknown';
+        facts.missingEvidence = [...new Set([...facts.missingEvidence, 'owner'])];
+      }
+      if (worker.harness === 'dsh' && facts.taskId) {
+        const previous = dshPages.get(worker.workerId);
+        const after = Math.max(previous?.nextAfter ?? 0, facts.eventCursor ?? 0);
+        try {
+          const page = await dshPage(facts.taskId, scope.principal, after);
+          facts.lastVerifiableStep = page.steps.at(-1) ?? (previous?.nextAfter === after ? previous.step : null) ?? facts.lastVerifiableStep;
+          facts.eventCursor = page.nextAfter;
+          if (page.nextAfter >= (dshPages.get(worker.workerId)?.nextAfter ?? 0)) {
+            dshPages.set(worker.workerId, { nextAfter: page.nextAfter, step: facts.lastVerifiableStep });
+          }
+          if (facts.lastVerifiableStep?.at > (worker.lastHostEventAt ?? 0)) {
+            worker.lastHostEventAt = facts.lastVerifiableStep.at;
+            snapshot.lastHostEventAt = Math.max(snapshot.lastHostEventAt ?? 0, worker.lastHostEventAt);
+          }
+        } catch (error) {
+          if (error.code === 'BOARD_SCOPE_DENIED') throw error;
+          facts.missingEvidence = [...new Set([...facts.missingEvidence, 'taskEvents'])];
+        }
+      }
+      if (Number.isInteger(facts.startedAt)) {
+        facts.elapsedMs = Math.max(0, (facts.endedAt ?? snapshot.asOf) - facts.startedAt);
+        facts.pidAlive = worker.state === 'unknown' || !facts.pid ? null : worker.state === 'running' && isProcessAlive(facts.pid);
+      }
+      const cwd = facts.cwd ?? facts.workspace?.cwd;
+      if (!cwd) return;
+      const baseline = facts.workspace;
+      const shared = boardIndex.shared({ ...worker, facts: { ...facts, cwd } });
+      const key = JSON.stringify([cwd, baseline?.baseCommit, baseline?.sharedCwdUnknownAuthor, shared]);
+      let sampling = gitSamples.get(key);
+      if (!sampling) {
+        sampling = sampleWorkspace(cwd, baseline ?? null, shared).finally(() => gitSamples.delete(key));
+        gitSamples.set(key, sampling);
+      }
+      facts.workspace = await sampling;
+      facts.missingEvidence = [...(facts.missingEvidence ?? []).filter(item => !['workspace', 'authorship'].includes(item)),
+        ...workspaceEvidence(facts.workspace)];
+    }));
+    return snapshot;
+  }
+
+  async function dshPage(taskId, principal, after) {
+    let owner, rows;
+    if (taskStore) {
+      owner = taskStore.get(taskId).submittedBy;
+    } else {
+      // The stdio peer lives outside DSH. Its loopback bridge_check with zero
+      // wait reads the host's TaskStore.events(taskId, {after,limit}) directly.
+      if (!isLocalBridgeUrl(config?.bridge?.url)) throw new PeerPolicyError('BOARD_UNAVAILABLE', 'DSH endpoint is unavailable');
+      const { effectiveEnv } = await resolveContext();
+      const credential = await resolveBridgeCredential({ env: effectiveEnv, credentialFile: config.bridge.credentialFile });
+      if (!credential) throw new PeerPolicyError('BOARD_SCOPE_DENIED', 'DSH credential is unavailable');
+      const response = await fetchImpl(config.bridge.url, { method: 'POST', redirect: 'error',
+        signal: AbortSignal.timeout(3000), headers: { 'Content-Type': 'application/json',
+          Authorization: `Bearer ${credential}`, ...bridgeViaHeaders(effectiveEnv) },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
+          name: 'bridge_check', arguments: { taskId, after, limit: 100, waitMs: 0 } } }) });
+      if (!response.ok) throw new PeerPolicyError('BOARD_UNAVAILABLE', 'DSH observation is unavailable');
+      const value = (await response.json()).result?.structuredContent;
+      if (value?.task?.id !== taskId || !Array.isArray(value.events)) throw new PeerPolicyError('BOARD_UNAVAILABLE', 'DSH event page is unavailable');
+      owner = value.task.submittedBy;
+      rows = value.events;
+    }
+    if (owner !== principal) throw new PeerPolicyError('BOARD_SCOPE_DENIED', 'DSH task has a different owner');
+    return taskStore ? observeDshEvents(taskStore, taskId, { after }) : summarizeDshEvents(rows, after);
   }
 
   async function capabilities() {
@@ -448,6 +600,14 @@ export function createPeerServer({
       for (const key of Object.keys(childEnv)) if (key.toUpperCase() === 'DSH_BRIDGE_URL') delete childEnv[key];
       childEnv.DSH_BRIDGE_URL = config.bridge.url;
     }
+    let boardBinding = null, workspace = null;
+    if (configuredState && resolveLineage) {
+      try {
+        boardBinding = await boardScope(bridgeCredential?.principal?.id);
+        if (context.isRoot) boardBinding.rootTask = boardRootTask ??= rootTask;
+        workspace = await sampleWorkspace(invocation.cwd);
+      } catch (error) { log({ phase: 'board-binding', code: error.code ?? 'BOARD_UNAVAILABLE' }); }
+    }
     const job = await jobManager.start({
       jobId: allocation.jobId,
       invocation,
@@ -455,6 +615,8 @@ export function createPeerServer({
       prompt,
       env: childEnv,
       bridge,
+      boardBinding,
+      workspace,
       timeoutMs: args.timeoutMs ?? limits.timeoutMs,
       title: args.title ?? null,
       cwd: invocation.cwd,
@@ -622,6 +784,10 @@ export function createPeerServer({
     switch (name) {
       case 'peer_capabilities':
         return capabilities();
+      case 'board_status':
+      case 'board_events':
+      case 'board_capabilities':
+        return readBoard(name, args);
       case 'peer_ask':
         return { job: await ask(args) };
       case 'peer_check':
@@ -722,6 +888,9 @@ export function createPeerServer({
     close: async () => {
       stopSweepTimers();
       await jobManager?.close();
+      await boardWriter?.close();
+      boardIndex?.close();
+      board?.close();
     },
   });
 }
