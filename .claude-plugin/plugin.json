@@ -9,7 +9,7 @@
     "dsh_project": {
       "type": "stdio",
       "command": "${user_config.node_path}",
-      "args": ["${CLAUDE_PLUGIN_ROOT}/bin/bridge.mjs"],
+      "args": ["${CLAUDE_PLUGIN_ROOT}/bin/bridge.mjs", "--sibling-bound"],
       "env": {
         "DSH_BRIDGE_URL": "${user_config.dsh_bridge_url}",
         "DSH_BRIDGE_CREDENTIAL_FILE": "${user_config.bridge_credential_file}"

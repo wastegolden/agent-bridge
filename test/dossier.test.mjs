@@ -166,6 +166,18 @@ test('bridge_dossier is advertised, dispatches to the read-only method and refus
   const dispatched=await call('bridge_dossier',{taskId:submitted.id},context);
   assert.deepEqual(dispatched,f.service.dossier(submitted.id));
 
+  const sessionId=dispatched.sessionId;
+  assert.ok(sessionId);
+  let queries=0;
+  f.adapter.sessionArchiveStatus=id=>{assert.equal(id,sessionId);queries++;return false;};
+  const query=async expected=>(await call('bridge_dossier',{taskId:submitted.id,archiveStatusForSession:expected},context)).currentArchive;
+  assert.deepEqual(await query(sessionId),{sessionId,archived:false});
+  assert.deepEqual(await query('other-session'),{sessionId,archived:null});
+  f.service.cleaning.add(submitted.id);
+  assert.deepEqual(await query(sessionId),{sessionId,archived:null});
+  f.service.cleaning.delete(submitted.id);
+  assert.equal(queries,1);
+
   const before=JSON.stringify(f.store.get(submitted.id));
   await call('bridge_dossier',{taskId:submitted.id},context);
   assert.equal(JSON.stringify(f.store.get(submitted.id)),before,'the dossier must not change task state');

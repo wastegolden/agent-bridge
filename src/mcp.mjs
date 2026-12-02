@@ -1,4 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { readSubmissionBinding, submissionTicketUnavailable } from './board/dsh-binding.mjs';
+import { hostname } from 'node:os';
+import { assertTaskWorkspaceAvailable } from './board/preempt.mjs';
 import { fail, realPath } from './contracts.mjs';
 import { CONTROLLER_ID_PATTERN, parseViaHeaders } from './controller-auth.mjs';
 import { TASK_PACKET_SCHEMA } from './task-packet-schema.mjs';
@@ -12,6 +15,9 @@ const object = properties => ({type:'object',properties,additionalProperties:fal
 export const BRIDGE_VERSION='2.1.1';
 const str={type:'string'};const num={type:'integer'};const bool={type:'boolean'};
 const taskArgs={taskId:str};
+const boardDeliverySchema={...object({deliveryId:{type:'string',minLength:1,maxLength:200},
+ controlRev:{type:'integer',minimum:0},queued:{type:'array',items:{type:'string',minLength:1}}}),
+ required:['deliveryId','controlRev','queued']};
 const overrideSchema=object({reason:{type:'string',maxLength:500,pattern:'\\S'}});
 overrideSchema.required=['reason'];
 // Lifecycle tool shapes. They are deliberately narrow: a clarification or follow-up
@@ -43,13 +49,13 @@ export const TOOLS=[
  ['bridge_submit','submit','Submit one bounded task. Defaults to Flash; returns durable task identity quickly. The complete packet shape is advertised in inputSchema.properties.packet.',object({packet:TASK_PACKET_SCHEMA}),['packet']],
  ['bridge_check','read','Read task state and cursor-based events; bounded wait does not cancel work.',object({...taskArgs,after:num,waitMs:num,limit:num}),['taskId']],
  ['bridge_result','read','Read complete result in repeatable slices with evidence and uncertainty. Omit attemptId for the current round or pass a round attemptId from a follow-up/dossier to read that earlier answer.',object({...taskArgs,offset:num,limit:num,attemptId:str}),['taskId']],
- ['bridge_dossier','read','Read-only closeout dossier for one owned task: the submitted request, effective route, workspace and review/integration evidence, acknowledgement and archive state. Large check output is truncated; read the full result with bridge_result.',object({...taskArgs}),['taskId']],
- ['bridge_approve','mutate','Controller authorizes execution after checking understanding against existing user authorization.',object({...taskArgs,revision:num,understandingHash:str}),['taskId','revision','understandingHash']],
+ ['bridge_dossier','read','Read-only closeout dossier for one owned task: the submitted request, effective route, workspace and review/integration evidence, acknowledgement and archive state. Pass archiveStatusForSession to query the current host archive status of the exact attached session. Large check output is truncated; read the full result with bridge_result.',object({...taskArgs,archiveStatusForSession:str}),['taskId']],
+ ['bridge_approve','mutate','Controller authorizes execution after checking understanding against existing user authorization.',object({...taskArgs,revision:num,understandingHash:str,boardDelivery:boardDeliverySchema}),['taskId','revision','understandingHash']],
  ['bridge_clarify','mutate','Clarify the understanding of one owned task in its existing session; only a task currently awaiting_approval is eligible, and any other state is rejected as a clarification conflict. Bounded versioned text is appended to the next understanding attempt as clearly delimited untrusted context; the original packet, scope, acceptance, model, workspace and revision stay unchanged. A clarification is never execution approval, the new understanding hash must still be approved, and an identical replay returns the same task without another attempt.',clarifyArgs,['taskId','revision','understandingHash','clarificationId','text']],
  ['bridge_followup','mutate','Ask one bounded follow-up question in the existing owned session of a settled read-only (investigate or review) task. Eligible only for a completed, failed or cancelled task with a host-confirmed stop, zero active jobs and children, and a persisted session receipt; project tasks, project workers and unapproved understanding-gated tasks are refused. The same session, packet, scope, model and permissions are reused and never widened. An identical followupId with identical content replays the original attempt without another turn; the same identifier with different content is a conflict. Read each round with bridge_result by attemptId.',followupArgs,['taskId','revision','afterAttemptId','followupId','text']],
- ['bridge_cancel','mutate','Cancel owned queued work, active turn and jobs; inspect stop confirmation.',object({...taskArgs,reason:str}),['taskId']],
+ ['bridge_cancel','mutate','Cancel owned queued work, active turn and jobs; inspect stop confirmation.',object({...taskArgs,reason:str,expectedAttemptId:str}),['taskId']],
  ['bridge_pause','mutate','Pause one recurrent supervisor project (host pause AND packet.project.maxRounds >= 2). The request is persisted before the call returns, no new worker or supervisor round is admitted, and owned work finishes naturally; the project becomes paused only once the current round and every owned worker prove their stop. Idempotent by requestId and never a cancellation.',object({...taskArgs,requestId:str,reason:str}),['taskId','requestId']],
- ['bridge_resume','mutate','Resume one paused recurrent supervisor project after re-checking real stop, ownership and dispatch evidence plus the immutable deadline and cumulative budget. An unproven, expired or exhausted checkpoint is refused with a typed code and retained; the same task record continues with no copy, budget reset or deadline extension. Idempotent by requestId.',object({...taskArgs,requestId:str,reason:str}),['taskId','requestId']],
+ ['bridge_resume','mutate','Resume one paused recurrent supervisor project after re-checking real stop, ownership and dispatch evidence plus the immutable deadline and cumulative budget. An unproven, expired or exhausted checkpoint is refused with a typed code and retained; the same task record continues with no copy, budget reset or deadline extension. Idempotent by requestId.',object({...taskArgs,requestId:str,reason:str,boardDelivery:boardDeliverySchema}),['taskId','requestId']],
  ['bridge_reconcile','mutate','Reconcile an ambiguous attempt against actual host state without replaying it.',object(taskArgs),['taskId']],
  ['bridge_list','read','List bridge-owned tasks; plugin tasks are separate from ordinary user conversations.',object({projectId:str,status:str,includeArchived:bool,submittedBy:{type:['string','null'],pattern:'^[a-z][a-z0-9-]{0,63}$'}}),[]],
  ['bridge_acknowledge','mutate','Controller records result collection/acceptance and artifact preservation.',object({...taskArgs,revision:num,accepted:bool,artifactState:ARTIFACT_STATE_SCHEMA,pinned:bool}),['taskId','revision']],
@@ -80,20 +86,33 @@ const boundedText=(a,key,max)=>{
 };
 const ownedRevision=a=>{if(!Number.isSafeInteger(a.revision)||a.revision<1)fail('INVALID_ARGUMENTS','revision must be a positive safe integer',{field:'revision',expected:'positive safe integer'});};
 
-export function createDispatcher(service){
+export function createDispatcher(service,{boardSubmissionMode='standalone'}={}){
+ if(!['standalone','sibling'].includes(boardSubmissionMode))fail('INVALID_CONFIG','boardSubmissionMode must be standalone or sibling');
  validateToolPolicies(TOOLS);
  const execute=async(name,a,context)=>{
   switch(name){
-   case 'bridge_submit':return service.submit(a.packet,{submittedBy:context.principal.id,via:context.via});
+   case 'bridge_submit':{
+    let boardBinding;
+    if(context.boardTicket)boardBinding=await readSubmissionBinding(service.boardStateDir,context.boardTicket,context.principal.id);
+    else if(boardSubmissionMode==='sibling')throw submissionTicketUnavailable();
+    else if(service.boardStateDir){
+     // Bare HTTP has no verified harness session. Keep it in a private task tree
+     // and retain its ordinary authenticated bridge_check/bridge_* controls.
+     const treeId='dsh-'+randomUUID();
+     boardBinding={treeId,rootTask:treeId,owner:treeId,parentWorkerId:null,principal:context.principal.id,
+      ownerPid:process.pid,ownerHost:hostname(),ownerStartedAt:Math.round(Date.now()-process.uptime()*1000)};
+    }
+    return service.submit(a.packet,{submittedBy:context.principal.id,via:context.via,...(boardBinding?{boardBinding}:{})});
+   }
    case 'bridge_check':return service.wait(a.taskId,a);
    case 'bridge_result':return service.result(a.taskId,a);
-   case 'bridge_dossier':return service.dossier(a.taskId);
+   case 'bridge_dossier':return service.dossier(a.taskId,{archiveStatusForSession:a.archiveStatusForSession});
    case 'bridge_approve':return service.approve(a.taskId,a);
    case 'bridge_clarify':return service.clarify(a.taskId,{revision:a.revision,understandingHash:a.understandingHash,clarificationId:a.clarificationId,text:a.text});
    case 'bridge_followup':return service.followup(a.taskId,{revision:a.revision,afterAttemptId:a.afterAttemptId,followupId:a.followupId,text:a.text});
-   case 'bridge_cancel':return service.cancel(a.taskId,a.reason);
+   case 'bridge_cancel':return service.cancel(a.taskId,a.reason,{expectedAttemptId:a.expectedAttemptId});
    case 'bridge_pause':return service.pause(a.taskId,{requestId:a.requestId,reason:a.reason});
-   case 'bridge_resume':return service.resume(a.taskId,{requestId:a.requestId,reason:a.reason});
+   case 'bridge_resume':return service.resume(a.taskId,{requestId:a.requestId,reason:a.reason,...(a.boardDelivery?{boardDelivery:a.boardDelivery}:{})});
    case 'bridge_reconcile':return service.reconcile(a.taskId);
    case 'bridge_list':return {tasks:service.list(a)};
    case 'bridge_acknowledge':return service.acknowledge(a.taskId,a);
@@ -122,6 +141,7 @@ export function createDispatcher(service){
    case 'bridge_workspace_refresh':{
     const task=service.store.get(a.taskId);if(!task.workspace||task.status!=='completed'||!task.stopConfirmed||task.activeJobs!==0)fail('TASK_NOT_SETTLED','Refresh requires an owned completed, stopped workspace');
     if(realPath(task.workspace.repository)!==realPath(a.targetRepository))fail('TARGET_MISMATCH','Refresh target must equal task repository');
+    assertTaskWorkspaceAvailable(service.boardStateDir,task,'refresh');
     // Clear review before Git can change the workspace, including partial failures.
     service.store.update(task.id,{review:null});
     const result=await service.workspaces.refresh(task.workspace,a);
@@ -131,6 +151,7 @@ export function createDispatcher(service){
     const task=service.store.get(a.taskId);if(!task.workspace||!task.review)fail('NO_REVIEW','No owned reviewed workspace');
     if(task.status!=='completed'||task.stopConfirmed!==true||task.activeJobs!==0)fail('TASK_NOT_SETTLED','Integration requires a completed, stopped task');
     if(realPath(task.workspace.repository)!==realPath(a.targetRepository))fail('TARGET_MISMATCH','Integration target must equal task repository');
+    assertTaskWorkspaceAvailable(service.boardStateDir,task,'integrate',a.targetRepository);
     const result=await service.workspaces.integrate(task.workspace,{...a,review:task.review});
     service.store.update(task.id,{integration:result,...(result.merged===true&&result.accepted===true?{artifactState:'merged'}:{artifactState:'unresolved'})});return result;
    }
@@ -152,6 +173,16 @@ export function createDispatcher(service){
   if(name==='bridge_clarify'||name==='bridge_followup'||name==='bridge_archive')ownedRevision(a);
   if(name==='bridge_clarify'){boundedText(a,'understandingHash');boundedText(a,'clarificationId',200);boundedText(a,'text',20000);}
   if(name==='bridge_followup'){boundedText(a,'afterAttemptId');boundedText(a,'followupId',200);boundedText(a,'text',20000);}
+  if(a.boardDelivery!==undefined){
+   const delivery=a.boardDelivery;
+   boundedText(delivery,'deliveryId',200);
+   if(Object.keys(delivery).some(key=>!Object.hasOwn(boardDeliverySchema.properties,key))||
+      !Number.isSafeInteger(delivery.controlRev)||delivery.controlRev<0||!Array.isArray(delivery.queued)||
+      delivery.queued.some(text=>typeof text!=='string'||!text.length||Buffer.byteLength(text)>8192)||
+      (name==='bridge_resume'&&delivery.deliveryId!==a.requestId)){
+    fail('INVALID_ARGUMENTS','Invalid Board delivery',{field:'boardDelivery'});
+   }
+  }
   if(spec.category==='mutate')boundedText(a,'taskId');
   const hasOverride=Object.hasOwn(a,'override');
   let reason;
@@ -213,9 +244,9 @@ export function createDispatcher(service){
  };
 }
 
-export function createMcpHandler(service,{registry,allowedHosts=['127.0.0.1','localhost'],maxBodyBytes=2_000_000}={}){
+export function createMcpHandler(service,{registry,allowedHosts=['127.0.0.1','localhost'],maxBodyBytes=2_000_000,boardSubmissionMode}={}){
  if(!registry||typeof registry.authenticate!=='function'||!Array.isArray(registry.ids))fail('AUTH_UNAVAILABLE','Controller registry required',{field:'registry',expected:'configured credential source available'});
- const call=createDispatcher(service);
+ const call=createDispatcher(service,{boardSubmissionMode});
  // Expose only bounded field/expected guidance from a domain error; never the raw
  // details object, which may carry paths, hashes or other internals.
  const safeDetails=details=>{
@@ -239,7 +270,7 @@ export function createMcpHandler(service,{registry,allowedHosts=['127.0.0.1','lo
    if(!msg||Array.isArray(msg)||msg.jsonrpc!=='2.0'||typeof msg.method!=='string'){send(res,400,{jsonrpc:'2.0',id:null,error:{code:-32600,message:'Invalid envelope'}});return;}
    let via;
    try{via=parseViaHeaders(req);}catch(error){send(res,400,{error:'invalid via',code:'VIA_INVALID',details:safeDetails(error.details)});return;}
-   const context={principal,via,controllerIds:registry.ids};
+   const context={principal,via,controllerIds:registry.ids,boardTicket:req.headers['x-agent-bridge-board-ticket']};
    if(msg.method.startsWith('notifications/')){send(res,202);return;}
    if(msg.id===undefined||msg.id===null){send(res,400,{jsonrpc:'2.0',id:null,error:{code:-32600,message:'Request identity required'}});return;}
    let result;
@@ -250,7 +281,7 @@ export function createMcpHandler(service,{registry,allowedHosts=['127.0.0.1','lo
    else if(msg.method==='tools/list')result={tools:TOOLS};
    else if(msg.method==='tools/call'){
     try{const value=await call(msg.params?.name,msg.params?.arguments,context);result={content:[{type:'text',text:JSON.stringify(value)}],structuredContent:value};}
-    catch(e){const details=safeDetails(e&&e.details);result={isError:true,content:[{type:'text',text:JSON.stringify({code:e.code??'INTERNAL',message:e.message,...(details?{details}:{})})}]};}
+    catch(e){const details=safeDetails(e&&e.details);result={isError:true,content:[{type:'text',text:JSON.stringify({code:e.code??'INTERNAL',message:e.message,...(e.retryable===true?{retryable:true}:{}),...(details?{details}:{})})}]};}
    }else{send(res,200,{jsonrpc:'2.0',id:msg.id,error:{code:-32601,message:'Method not found'}});return;}
    send(res,200,{jsonrpc:'2.0',id:msg.id,result});
   }catch{if(!res.headersSent)send(res,500,{error:'bridge request failed'});else res.end();}

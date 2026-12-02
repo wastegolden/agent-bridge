@@ -8,6 +8,8 @@
 // can never alter it or write to stdout.
 import process from 'node:process';
 import readline from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
+import { carrierSubmissionTicket, submissionSocket } from '../src/board/dsh-binding.mjs';
 
 import {
   createCarrier,
@@ -29,6 +31,18 @@ if (!token) {
   process.exit(2);
 }
 
-const carrier = createCarrier({ env, credentialFile, logger: log });
+const siblingBound = process.argv.includes('--sibling-bound');
+const carrier = createCarrier({ env, credentialFile, logger: log, getSubmissionTicket: siblingBound ? async () => {
+  const address = submissionSocket();
+  // The harness may launch its two stdio MCPs concurrently.
+  for (let attempt = 0; attempt < 10; attempt++) {
+    try { return await carrierSubmissionTicket(address); }
+    catch (error) {
+      if (!['ENOENT','ECONNREFUSED','ECONNRESET','EPIPE'].includes(error.code)) throw error;
+      await delay(100);
+    }
+  }
+  return null;
+} : undefined });
 await carrier.start();
 carrier.attach((options) => readline.createInterface(options));

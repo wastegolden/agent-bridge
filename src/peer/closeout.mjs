@@ -31,7 +31,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 
 import { PeerPolicyError } from './chain.mjs';
-import { TERMINAL_JOB_STATES } from './jobs.mjs';
+import { isBoardJobVisible, TERMINAL_JOB_STATES } from './jobs.mjs';
 import {
   DEFAULT_DISPUTED_RETAIN_DAYS,
   DEFAULT_RECORD_DIR,
@@ -186,6 +186,7 @@ export async function closeoutRootTask({
   recordsConfig = { dirName: '.agent-bridge/records', retainDays: 3, disputedRetainDays: 30 },
   now = Date.now,
   readFileImpl = readFile,
+  resolveBoardScope = null,
 } = {}) {
   const parsed = validateInput(input);
   const task = requireNonBlankString(rootTask, 'rootTask');
@@ -207,16 +208,44 @@ export async function closeoutRootTask({
   // requires rootTask, so every candidate is read through wait(jobId, 0).
   const selectedJobIds = [];
   const jobRecords = new Map();
+  // Old ledgers and peer-only runs have no Board binding. Opening a Board later
+  // does not change their provenance. Bound jobs always require verified scope.
+  let scopeRequest;
+  if (parsed.bridgeTaskIds.length) {
+    const scope = await (scopeRequest = resolveBoardScope?.());
+    const visible = new Set(scope?.bridgeTaskIds);
+    if (parsed.bridgeTaskIds.some(id => !visible.has(id))) {
+      throw new PeerPolicyError('BOARD_SCOPE_DENIED', 'Bridge task outside the bound closeout scope');
+    }
+  }
+  async function inScope(record) {
+    const binding = record.boardBinding;
+    const sameTask = (record.rootTask == null || record.rootTask === task) &&
+      (record.root == null || record.root === context?.root);
+    if (binding == null) return sameTask;
+    if (![1, 2].includes(binding.version ?? 1)) return false;
+    const scope = await (scopeRequest ??= resolveBoardScope?.());
+    if (!sameTask) return false;
+    if (isBoardJobVisible(scope, record)) return true;
+    return binding.version === 2 && scope?.workerIds === null && scope.principal === binding.principal &&
+      Boolean(scope.rootSession) && scope.rootSession === binding.rootSession;
+  }
   if (parsed.peerJobIdsGiven) {
     selectedJobIds.push(...parsed.peerJobIds);
   } else {
-    const listed = await jobs.list({ limit: MAX_JOB_LIST });
+    const listed = await jobs.list({ limit: MAX_JOB_LIST, reconcileLost:false });
     for (const entry of Array.isArray(listed) ? listed : []) {
       const jobId = typeof entry === 'string' ? entry : isObject(entry) && typeof entry.jobId === 'string' ? entry.jobId : null;
       if (jobId === null) continue;
-      const record = await jobs.wait(jobId, 0);
+      const record = await jobs.wait(jobId, 0, { reconcileLost:false });
       jobRecords.set(jobId, record);
-      if (isObject(record) && record.rootTask === task) selectedJobIds.push(jobId);
+      if (!isObject(record) || record.rootTask !== task) continue;
+      try {
+        if (await inScope(record)) selectedJobIds.push(jobId);
+      } catch (error) {
+        // Implicit collection ignores inaccessible Board jobs sharing a legacy task label.
+        if (!['BOARD_SCOPE_DENIED', 'BOARD_DISABLED'].includes(error.code)) throw error;
+      }
     }
   }
   if (selectedJobIds.length === 0 && parsed.bridgeTaskIds.length === 0) {
@@ -225,9 +254,11 @@ export async function closeoutRootTask({
 
   // Every selected job must have stopped: a running job has no final answer to store.
   for (const jobId of selectedJobIds) {
-    const record = jobRecords.get(jobId) ?? await jobs.wait(jobId, 0);
-    jobRecords.set(jobId, record);
+    let record = jobRecords.get(jobId) ?? await jobs.wait(jobId, 0, { reconcileLost:false });
     if (!isObject(record)) throw notReady(`peer job ${jobId} could not be read`, 'peerJobIds');
+    if (!await inScope(record)) throw new PeerPolicyError('BOARD_SCOPE_DENIED', 'Peer job outside the bound closeout scope');
+    if (!TERMINAL_JOB_STATES.includes(record.status)) record = await jobs.wait(jobId, 0);
+    jobRecords.set(jobId, record);
     if (!TERMINAL_JOB_STATES.includes(record.status)) {
       throw notReady(`peer job ${jobId} is ${record.status ?? 'unknown'}; it must finish before the closeout`, 'peerJobIds');
     }

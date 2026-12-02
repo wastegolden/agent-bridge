@@ -63,6 +63,7 @@ test('closeout stores credential owner and dossier submittedBy in Markdown, inde
     submittedBy: A, controller: 'codex', acknowledgement: { resultCollected: true },
   } });
   const spec = {
+    resolveBoardScope: () => ({ bridgeTaskIds: ['task-1'] }),
     stateDir, bridge, rootTask: 'root', context: { self: 'codex', chain: ['claude-code', 'codex'] }, now: () => NOW,
     jobs: { list: async () => [], wait: async () => null, result: async () => null },
     input: { title: 'Ownership', outcome: 'accepted', conclusion: 'Verified', projectRoot, bridgeTaskIds: ['task-1'] },
@@ -91,6 +92,7 @@ test('closeout identity outage refuses new writes', async (t) => {
   const bridge = bridgeFor(A, { 'task-1': { status: 'completed', acknowledgement: { resultCollected: true } } });
   bridge.controllerIdentity = async () => { throw new PeerPolicyError('PEER_BRIDGE_UNAVAILABLE', 'offline'); };
   await assert.rejects(closeoutRootTask({
+    resolveBoardScope: () => ({ bridgeTaskIds: ['task-1'] }),
     stateDir: path.join(root, 'state'), bridge, rootTask: 'root',
     jobs: { list: async () => [], wait: async () => null, result: async () => null },
     input: { title: 'Outage', outcome: 'accepted', conclusion: 'Stored later', projectRoot: root, bridgeTaskIds: ['task-1'] },

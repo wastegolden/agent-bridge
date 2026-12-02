@@ -2,9 +2,13 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { validatePacket, clone, digest, fail, TERMINAL, isWithin } from './contracts.mjs';
 import { resolveModel } from './models.mjs';
-import { buildPrompt, buildExecutionPrompt, buildFollowupPrompt } from './context.mjs';
+import { buildPrompt, buildExecutionPrompt, buildFollowupPrompt, renderBoardDelivery } from './context.mjs';
 import { clarificationRequestHash, followupRequestHash } from './store.mjs';
 import { recoverCommandJobs } from './command-jobs.mjs';
+import { assertTaskWorkspaceAvailable } from './board/preempt.mjs';
+import { BoardStore } from './board/store.mjs';
+import { summarizeDshEvents } from './board/observe.mjs';
+import { projectDshTask } from './board/wake.mjs';
 import { PROJECT_WAITING, PROJECT_PAUSING, PROJECT_PAUSED, buildProjectPrompt, buildRoundPrompt, createProjectRecord, projectDeadlineRemaining, resolveProjectGrant } from './long-task.mjs';
 
 const ACTIVE = new Set(['starting','running','cancelling',PROJECT_WAITING,PROJECT_PAUSING,PROJECT_PAUSED]);
@@ -58,7 +62,8 @@ function dossierEvidence(value){
 }
 
 export class BridgeService {
-  constructor({store,adapter,workspaces,profiles=[],skills=[],defaults,maxConcurrent=4,routeLimits={},retention={successDays:7,failureDays:30},supervisor,projects}={}) {
+  constructor({store,adapter,workspaces,boardStateDir=store?.directory,profiles=[],skills=[],defaults,maxConcurrent=4,routeLimits={},retention={successDays:7,failureDays:30},supervisor,projects}={}) {
+    this.boardStateDir=boardStateDir;
     this.store=store;this.adapter=adapter;this.workspaces=workspaces;this.profiles=profiles;this.skills=skills;this.defaults=defaults;
     if(!Number.isInteger(maxConcurrent)||maxConcurrent<1||maxConcurrent>128)fail('INVALID_CONFIG','maxConcurrent must be 1..128');
     this.maxConcurrent=maxConcurrent;this.routeLimits=routeLimits;this.running=new Map();this.draining=false;this.closed=false;this.retention=retention;this.cleaning=new Set();
@@ -71,6 +76,38 @@ export class BridgeService {
     // The long-task project runtime is optional too: absence refuses packet.project
     // and leaves every legacy path byte-identical.
     this.projects=projects??null;
+    this.pendingBoardTasks=new Set();
+    this.store.onBoardChange=id=>{
+      this.pendingBoardTasks.add(id);
+      if(!this.boardTimer&&!this.closed)this.boardTimer=setTimeout(()=>this.flushBoard(),0);
+    };
+  }
+  flushBoard(){
+    clearTimeout(this.boardTimer);
+    this.boardTimer=null;
+    for(const id of this.pendingBoardTasks){
+      try{
+        this.board??=new BoardStore({stateDir:this.boardStateDir});
+        const task=this.store.get(id);
+        projectDshTask(this.board,task);
+        const row=this.board.db.prepare("SELECT control_rev, json_extract(facts,'$.eventCursor') AS cursor FROM workers WHERE worker_id=?").get(id);
+        const events=this.store.events(id,{after:row.cursor??0,limit:100});
+        if(events.length)this.board.writeTransaction(db=>{
+          const page=summarizeDshEvents(events,row.cursor??0);
+          for(const step of page.steps)this.board.appendEvent({treeId:task.boardBinding.treeId,workerId:id,attemptId:step.attemptId,
+            controlRev:row.control_rev,kind:'step',at:step.at,sourceKey:'dsh-step/'+step.seq});
+          db.prepare("UPDATE workers SET facts=json_set(facts,'$.eventCursor',?),last_host_event_at=max(coalesce(last_host_event_at,0),?) WHERE worker_id=?")
+            .run(page.nextAfter,events.at(-1).timestamp,id);
+          if(page.steps.length)db.prepare("UPDATE workers SET facts=json_set(facts,'$.lastVerifiableStep',json(?)) WHERE worker_id=?")
+            .run(JSON.stringify(page.steps.at(-1)),id);
+        });
+        if(events.length<100)this.pendingBoardTasks.delete(id);
+      }catch(e){
+        if(e.code==='TASK_NOT_FOUND'){this.pendingBoardTasks.delete(id);continue;}
+        this.lastError={code:e.code??'BOARD_UNAVAILABLE',message:e.message};
+      }
+    }
+    if(this.pendingBoardTasks.size&&!this.closed)this.boardTimer=setTimeout(()=>this.flushBoard(),500).unref();
   }
   async submit(packet,identity) {
     if(!identity||identity.submittedBy===undefined||identity.via===undefined)fail('AUTH_UNAVAILABLE','Submission identity is required',{field:'identity',expected:'configured credential source available'});
@@ -121,7 +158,8 @@ export class BridgeService {
       try{callbackBinding=this.supervisor.callbackSnapshot({grantId:p.rootCallback.grantId,taskKey:p.idempotencyKey});}
       catch(e){fail(e.code==='supervisor/callback-ungranted'?'CALLBACK_UNGRANTED':'CALLBACK_INVALID',e.message,{field:'rootCallback.grantId'});}
     }
-    const submitted=this.store.submit(p,{submittedBy,via,effectiveModel:model,preflight,callbackBinding,project});
+    const submitted=this.store.submit(p,{submittedBy,via,effectiveModel:model,preflight,callbackBinding,project,boardBinding:identity.boardBinding});
+    if(submitted.task.boardBinding){this.pendingBoardTasks.add(submitted.task.id);this.flushBoard();}
     // ADMISSION happens exactly once, right after the real task is persisted and before
     // any dispatch: the project deadline is armed and the supervisor's EFFECTIVE packet
     // budget is clamped to the grant here, so a silent or capacity-queued planner is
@@ -135,7 +173,7 @@ export class BridgeService {
     return this.view(this.store.get(submitted.task.id));
   }
   view(task) {
-    const {packet,effectivePacket,result,prompt,callbackBinding,children,followups,...summary}=task;
+    const {packet,effectivePacket,result,prompt,callbackBinding,children,followups,boardBinding,boardDelivery,adoptedBoardDelivery,...summary}=task;
     // Follow-up snapshots may carry complete replaced results. The list/check view
     // exposes only the compact round index; the full history stays behind
     // bridge_result(attemptId) and bridge_dossier.
@@ -216,14 +254,16 @@ export class BridgeService {
     const followupEntry=task.continuationKind==='followup'
       ?(Array.isArray(task.followups)?task.followups.find(entry=>entry&&entry.attemptId===task.attemptId):null)
       :null;
-    const prompt=task.continuationKind==='followup'
+    let prompt=task.continuationKind==='followup'
       ?(followupEntry?buildFollowupPrompt(effective,{taskId:id,round:followupEntry.round,followupId:followupEntry.followupId,text:followupEntry.text}):fail('FOLLOWUP_CONFLICT','The current follow-up attempt has no persisted question entry'))
       :effective.project!==undefined
         ?(task.continuationKind==='supervisor-round'?buildRoundPrompt(effective,task):buildProjectPrompt(effective,task.effectiveModel,task.project?.grant??{workerScope:effective.project.workerScope,maxWorkers:8,maxConcurrentWorkers:3,maxRepairAttempts:2,maxWorkerStarts:24,maxTotalToolCalls:10000,timeoutMs:3600000},task.id))
         :task.executionApproved?buildExecutionPrompt(promptPacket,task.understanding):buildPrompt(promptPacket,{model:task.effectiveModel,skills:selectedSkills});
+    if(task.boardDelivery && task.continuationKind!=='supervisor-round')prompt+='\n\n'+renderBoardDelivery(task.boardDelivery);
     task=this.store.update(id,{prompt,effectivePacket:effective,startedAt:Date.now()});
     const attemptId=task.attemptId;
     const callbacks={onEvent:e=>this.onEvent(id,attemptId,e),onResult:r=>this.finish(id,r,attemptId)};
+    assertTaskWorkspaceAvailable(this.boardStateDir,task,'dispatch');
     // Mark dispatch before crossing the host boundary. A crash here reconciles as unknown, never auto replays.
     this.store.update(id,{dispatchStarted:true,dispatchPending:true});
     this.store.event(id,{type:'task/dispatching',revision:task.revision,attemptId});
@@ -278,6 +318,15 @@ export class BridgeService {
     if(current.attemptId!==task.attemptId)return;
     // Only this attempt's receipt resolves the persisted dispatch-pending marker.
     const changes={sessionId:receipt.sessionId,requestId:receipt.requestId,effectiveModel:receipt.effectiveModel??task.effectiveModel,effectivePolicy:receipt.effectivePolicy,dispatchReceiptAt:Date.now(),dispatchPending:false};
+    if(task.boardDelivery){
+      if(receipt.attemptId!==attemptId || (receipt.taskId!==undefined && receipt.taskId!==id) ||
+          typeof receipt.requestId!=='string' || !receipt.requestId.trim() || typeof receipt.sessionId!=='string' ||
+          !receipt.sessionId.trim() || (task.sessionId && task.sessionId!==receipt.sessionId)){
+        fail('WAKE_UNCONFIRMED','The adapter receipt does not identify the Board delivery attempt');
+      }
+      changes.adoptedBoardDelivery={...task.boardDelivery,attemptId,requestId:receipt.requestId};
+      changes.boardDelivery=null;
+    }
     if(current.status==='starting')changes.status='running';
     this.store.update(id,changes);
     if(current.status==='cancelling')await this.cancel(id,'cancellation requested during dispatch');
@@ -503,7 +552,7 @@ export class BridgeService {
     const entry=outcome.task.followups[outcome.task.followups.length-1];
     return {...this.get(id),followup:{followupId:entry.followupId,afterAttemptId:entry.afterAttemptId,attemptId:entry.attemptId,round:entry.round,replay:false}};
   }
-  approve(id,{revision,understandingHash}){
+  approve(id,{revision,understandingHash,boardDelivery}){
     const task=this.store.get(id);
     if(task.status!=='awaiting_approval'||revision!==task.revision||understandingHash!==task.understandingHash)fail('APPROVAL_CONFLICT','Approval must match the awaiting task revision and understanding');
     // An unfinished understanding dispatch has no accountable receipt yet, so a
@@ -512,7 +561,7 @@ export class BridgeService {
     if(task.stopConfirmed!==true||task.activeJobs!==0)fail('APPROVAL_CONFLICT','Approval requires a stopped understanding attempt with zero active jobs');
     if(typeof task.sessionId!=='string'||!task.sessionId.trim())fail('APPROVAL_CONFLICT','Approval requires the persisted session of the understanding dispatch');
     if(!Number.isFinite(task.dispatchReceiptAt))fail('APPROVAL_CONFLICT','Approval requires the persisted receipt of the understanding dispatch');
-    this.store.beginAttempt(id,{executionApproved:true,status:'queued',phase:'queued',continuationKind:null,dispatchStarted:false,dispatchPending:false,dispatchReceiptAt:null,requestId:null});this.store.event(id,{type:'task/approved',revision,understandingHash});this.kick();return this.get(id);
+    this.store.beginAttempt(id,{executionApproved:true,status:'queued',phase:'queued',continuationKind:null,dispatchStarted:false,dispatchPending:false,dispatchReceiptAt:null,requestId:null,...(boardDelivery?{boardDelivery}:{})});this.store.event(id,{type:'task/approved',revision,understandingHash});this.kick();return this.get(id);
   }
   /**
    * Durable pause of a recurrent supervisor project. The request is persisted before
@@ -545,7 +594,7 @@ export class BridgeService {
    * extension) or refuses with a typed code and keeps the checkpoint. Idempotent by
    * `requestId`.
    */
-  async resume(id,{requestId,reason}={}){
+  async resume(id,{requestId,reason,boardDelivery}={}){
     if(typeof requestId!=='string'||!requestId.trim()||requestId.length>200)fail('INVALID_RESUME','requestId must be a nonblank string of at most 200 characters',{field:'requestId',expected:'nonblank string of at most 200 characters'});
     const task=this.store.get(id);
     if(!task.project)fail('PROJECT_UNSUPPORTED','resume requires a long-task project task');
@@ -556,18 +605,24 @@ export class BridgeService {
     try{
       // Same rule as pause: mutate first, then report the FRESH post-mutation state, so a
       // resumed project is never reported with its stale pre-resume status/checkpoint.
-      const outcome=this.projects.resumeRequest({taskId:id,requestId:requestId.trim(),reason});
+      const outcome=this.projects.resumeRequest({taskId:id,requestId:requestId.trim(),reason,...(boardDelivery?{boardDelivery}:{})});
       return {...this.get(id),resume:outcome};
     }
     finally{this.controlBusy.delete(id);}
   }
-  async cancel(id,reason='controller requested'){
-    const task=this.store.get(id);
+  async cancel(id,reason='controller requested',options={}){
+    // The attempt check and durable intent share the same SQLite write lock.
+    // An unguarded legacy cancellation keeps its existing store entry point.
+    const recordIntent=()=>{
+      const task=this.store.get(id);
+      if(options?.expectedAttemptId!==undefined&&task.attemptId!==options.expectedAttemptId)
+        fail('STALE_ATTEMPT','The cancellation targets a superseded attempt');
+      if(!TERMINAL.has(task.status))
+        this.store.update(id,{cancellationRequested:{reason:String(reason??'').slice(0,200),at:Date.now()}});
+      return task;
+    };
+    const task=options?.expectedAttemptId===undefined?recordIntent():this.store.transaction(recordIntent);
     if(TERMINAL.has(task.status))return {...this.view(task),cancel:{accepted:false,alreadyFinished:true}};
-    // A controller cancellation is recorded durably BEFORE it is attempted: a worker
-    // cancelled by the controller must stay cancelled and can never be mistaken for an
-    // ordinary failure that the long-task orchestrator may repair.
-    this.store.update(id,{cancellationRequested:{reason:String(reason??'').slice(0,200),at:Date.now()}});
     // A project waiting between rounds, or held in a pause checkpoint, has no live
     // supervisor session to cancel: the runtime cancels its owned workers and reports
     // whether every stop was proven. A cancel request is never a resume.
@@ -610,9 +665,11 @@ export class BridgeService {
     // attempt, nor a SAME attempt that already settled with a positive stop. Without this
     // fence a late `adapter/unknown-task` from a timeout cancellation can clobber the
     // numeric-zero stop proof a later receipt established (see watchdog-brief.md item 2).
-    const cancelAttemptId=this.store.get(id).attemptId;
+    const cancelAttemptId=task.attemptId;
     try{
-      const outcome=await this.adapter.cancel(this.store.get(id));
+      const cancelTask=this.store.get(id);
+      if(cancelTask.attemptId!==cancelAttemptId)fail('STALE_ATTEMPT','The task advanced before dispatch');
+      const outcome=await this.adapter.cancel(cancelTask);
       if(this.#cancelWriteAllowed(id,cancelAttemptId)){
         if(outcome.stopConfirmed===true&&Array.isArray(outcome.remaining)&&outcome.remaining.length===0&&!this.running.get(id)?.dispatchPending)this.finish(id,{status:'cancelled',text:this.store.get(id).result.text,stopConfirmed:true,activeJobs:0},cancelAttemptId);
         else this.store.update(id,{stopConfirmed:false,cancelRemaining:outcome.remaining??['confirmation unavailable']});
@@ -680,7 +737,7 @@ export class BridgeService {
    * bounded to its LAST 4000 characters, so the dossier cannot mutate or bloat around
    * the full result that `result(id)` continues to serve. No state is changed here.
    */
-  dossier(id){
+  dossier(id,{archiveStatusForSession}={}){
     const task=this.store.get(id);
     const packet=task.packet&&typeof task.packet==='object'?task.packet:{};
     const controller=packet.metadata?.controller;
@@ -766,6 +823,11 @@ export class BridgeService {
         pinned:task.pinned===true
       },
       archive:dossierEvidence(task.archive),
+      ...(archiveStatusForSession!==undefined?{currentArchive:{
+        sessionId:task.sessionId??null,
+        archived:task.sessionId===archiveStatusForSession&&!this.cleaning.has(id)
+          ?this.adapter.sessionArchiveStatus?.(archiveStatusForSession)??null:null,
+      }}:{}),
       stop:{stopConfirmed:task.stopConfirmed===true,activeJobs:Number.isInteger(task.activeJobs)?task.activeJobs:null},
       result:{available:task.resultAvailable===true||resultText!==null,totalChars:resultText===null?null:resultText.length}
     };
@@ -821,6 +883,7 @@ export class BridgeService {
   }
   async recover(){
     for(const t of this.store.list()){
+      if(t.boardBinding)this.store.onBoardChange(t.id);
       if(!ACTIVE.has(t.status)&&t.status!=='unknown')continue;
       // A long-task project carries its own durable plan. Recovery never replays the
       // supervisor round and never redispatches ambiguous worker work: the runtime
@@ -912,14 +975,17 @@ export class BridgeService {
     if(this.cleaning.has(id))fail('CLEANUP_BUSY','Cleanup is already running');this.cleaning.add(id);
     try{
     if(t.workspace&&!['merged','preserved','discarded'].includes(t.artifactState))fail('INVALID_ARTIFACT_STATE','Workspace artifacts must be resolved before cleanup');
+    assertTaskWorkspaceAvailable(this.boardStateDir,t,'cleanup');
     const outcome=await this.adapter.cleanup(t);
     if(outcome.cleaned!==true)return {taskId:id,...decision,cleaned:false,outcome};
     if(t.workspace){
       if(!['merged','preserved','discarded'].includes(t.artifactState))fail('INVALID_ARTIFACT_STATE','Workspace artifacts must be resolved before cleanup');
+      assertTaskWorkspaceAvailable(this.boardStateDir,t,'cleanup');
       await this.workspaces.remove(t.workspace,{artifactState:t.artifactState,pinned:t.pinned});
     }
     this.store.update(id,{archivedAt:Date.now(),cleanup:outcome});this.store.event(id,{type:'task/archived'});return {taskId:id,cleaned:true,outcome};
     }finally{this.cleaning.delete(id);}
   }
-  close(){this.closed=true;for(const r of this.running.values())if(r.timer)clearTimeout(r.timer);}
+  close(){this.closed=true;for(const r of this.running.values())if(r.timer)clearTimeout(r.timer);
+    this.flushBoard();this.board?.close();this.board=null;this.store.onBoardChange=null;}
 }

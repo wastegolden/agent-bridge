@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { lacksProcessTableAccess } from './helpers/windows-process-table.mjs';
 import { mkdtemp, mkdir, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -141,6 +142,7 @@ test('claude review exposes only read-only built-ins, no MCP, denies write tools
   assert.ok(delegate.args.includes('--strict-mcp-config'), 'a sub-controller uses credential-aware stdio MCP entries');
   const delegateMcp = JSON.parse(delegate.args[delegate.args.indexOf('--mcp-config') + 1]);
   assert.deepEqual(Object.keys(delegateMcp.mcpServers).sort(), ['plugin_agent-bridge_agent_peer', 'plugin_agent-bridge_dsh_project']);
+  assert.deepEqual(delegateMcp.mcpServers['plugin_agent-bridge_dsh_project'].args.slice(1), ['--sibling-bound']);
   assert.ok(!delegate.args.includes('--no-session-persistence'), 'a delegate session is persisted so it can be continued');
   assert.equal(delegate.args[delegate.args.indexOf('--resume') + 1], 'a73c13c2-5006-4731-b1d3-93a817b735bc');
 });
@@ -344,7 +346,23 @@ test('an executable pattern breaks an mtime tie with the greatest path', async (
 
 // --- jobs + server end to end with the fake CLI ------------------------------
 
-const fakeSpawn = (command, args, options) => spawn(process.execPath, [FAKE, ...args], options);
+const fixtureChildren = new Map();
+const fakeSpawn = (command, args, options) => {
+  const child = spawn(process.execPath, [FAKE, ...args], options);
+  fixtureChildren.set(child.pid, child);
+  child.once('exit', () => fixtureChildren.delete(child.pid));
+  return child;
+};
+
+
+async function stopFixture(pid) {
+  const native = await defaultKillTree(pid);
+  if (native.ok || !lacksProcessTableAccess()) return native;
+  // fake-peer-cli is one process and creates no descendants. The ChildProcess handle
+  // belongs to this fixture. Job completion is still proved by its actual exit.
+  const child = fixtureChildren.get(pid);
+  return child ? { ok: child.kill() } : native;
+}
 
 async function withServer(env, fn, { maxConcurrent = 3, killTree, resolveLineage = null, peers } = {}) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'agent-peer-'));
@@ -363,7 +381,7 @@ async function withServer(env, fn, { maxConcurrent = 3, killTree, resolveLineage
     shutdownGraceMs: 15_000,
     killTree: async (pid) => {
       kills.push(pid);
-      return killTree ? killTree(pid) : defaultKillTree(pid);
+      return killTree ? killTree(pid) : stopFixture(pid);
     },
   });
   const server = createPeerServer({ env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, CLAUDECODE: '1', CODEX_THREAD_ID: 'caller', ...env }, config, jobs, resolveLineage, startSweepTimer: false });
@@ -387,7 +405,7 @@ test('mcp handshake, catalog and strict JSON-RPC envelopes', async () => {
     const init = await server.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
     assert.equal(init.result.serverInfo.name, 'agent-peer');
     const list = await server.handle({ jsonrpc: '2.0', id: 'two', method: 'tools/list' });
-    assert.deepEqual(list.result.tools.map((t) => t.name), ['peer_capabilities', 'peer_ask', 'peer_check', 'peer_result', 'peer_cancel', 'peer_list', 'record_closeout', 'record_list', 'cleanup_run']);
+    assert.deepEqual(list.result.tools.map((t) => t.name), ['peer_capabilities', 'peer_ask', 'peer_check', 'peer_result', 'peer_cancel', 'peer_list', 'board_status', 'board_events', 'board_capabilities', 'board_command', 'board_receipt', 'board_handoff', 'record_closeout', 'record_list', 'cleanup_run']);
     assert.equal(list.id, 'two');
     assert.equal(await server.handle({ jsonrpc: '2.0', method: 'notifications/initialized' }), null);
     assert.equal((await server.handle({ jsonrpc: '2.0', id: null, method: 'ping' })).error.code, -32600);
@@ -411,6 +429,13 @@ test('root claude-code consults codex; the child inherits the chain, not the cal
     assert.equal(asked.job.status, 'completed', JSON.stringify(asked));
     assert.equal(asked.job.sessionId, '01a1119d-5fcc-7880-bfd6-0fb84f99c67f');
     const result = await rpc(server, 'peer_result', { jobId: asked.job.jobId });
+    const checked = await rpc(server, 'peer_check', { jobId: asked.job.jobId });
+    for (const job of [asked.job, checked.job, result.job]) {
+      for (const field of ['boardBinding', 'workspace', 'lastVerifiableStep', 'workerClaim', 'stepSequence',
+        'liveSteps', 'lastHostEventAt']) assert.equal(Object.hasOwn(job, field), false, field);
+      assert.equal(typeof job.stdoutBytes, 'number');
+      assert.equal(typeof job.stderrBytes, 'number');
+    }
     const echo = JSON.parse(result.finalMessage.replace(/^CODEX-ECHO /, ''));
     assert.equal(echo.self, 'codex');
     assert.equal(echo.chain, 'claude-code>codex');
@@ -679,7 +704,7 @@ test('an unconfirmed kill is reported and the job stays non-terminal', async () 
     assert.match(cancelled.job.errors.join(' '), /kill was not confirmed/);
     const result = await rpc(server, 'peer_result', { jobId: sleeping.job.jobId });
     assert.equal(result.complete, false);
-    await defaultKillTree(stray);
+    await stopFixture(stray);
     assert.equal((await rpc(server, 'peer_check', { jobId: sleeping.job.jobId, waitMs: 20_000 })).job.status, 'cancelled');
   }, { killTree: async () => ({ ok: false, code: 5 }) });
 });
@@ -707,7 +732,7 @@ test('the concurrency limit holds for simultaneous requests', async () => {
 test('shutdown stops active children and records the real outcome', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'agent-peer-close-'));
   try {
-    const jobs = createPeerJobs({ stateDir: dir, spawnImpl: fakeSpawn, shutdownGraceMs: 15_000 });
+    const jobs = createPeerJobs({ stateDir: dir, spawnImpl: fakeSpawn, killTree: stopFixture, shutdownGraceMs: 15_000 });
     const allocation = jobs.allocate();
     const plan = planPeerCall(rootClaude(), { target: 'codex', mode: 'consult' });
     const started = await jobs.start({
@@ -789,11 +814,18 @@ test('bin/peer-mcp.mjs speaks MCP over real stdio and exits when stdin closes', 
     assert.equal(await exited, 0);
     assert.equal(replies.find((r) => r.id === 1).result.serverInfo.name, 'agent-peer');
     assert.equal(replies.find((r) => r.id === null).error.code, -32700);
-    assert.equal(replies.find((r) => r.id === 2).result.tools.length, 9);
+    assert.equal(replies.find((r) => r.id === 2).result.tools.length, 15);
     const caps = replies.find((r) => r.id === 3).result.structuredContent;
-    assert.equal(caps.self, 'claude-code');
-    assert.equal(caps.isRootController, true);
-    assert.equal(caps.chainSource, 'environment', 'no ledger ancestor for a root controller');
+    if (lacksProcessTableAccess()) {
+      assert.equal(caps.contextError.code, 'PEER_LINEAGE_UNAVAILABLE');
+      assert.equal(caps.self, null);
+      assert.equal(caps.isRootController, null);
+      assert.equal(caps.chainSource, 'unverified');
+    } else {
+      assert.equal(caps.self, 'claude-code');
+      assert.equal(caps.isRootController, true);
+      assert.equal(caps.chainSource, 'environment', 'no ledger ancestor for a root controller');
+    }
     assert.equal(replies.length, 4, 'the notification got no reply');
   } finally {
     await rm(dir, { recursive: true, force: true });

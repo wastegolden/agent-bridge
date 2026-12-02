@@ -3,6 +3,17 @@ import fs from 'node:fs';import os from 'node:os';import path from 'node:path';
 import {createDispatcher,createMcpHandler} from '../src/mcp.mjs';
 import {loadControllerRegistry} from '../src/controller-auth.mjs';
 const context={principal:{id:'codex',admin:false},via:null,controllerIds:['codex']};
+test('invalid Board delivery never enters the DSH approval or resume dispatcher',async()=>{
+ const dispatch=createDispatcher({store:{get(){assert.fail('invalid delivery reached the task store');}}});
+ const base={deliveryId:'wake',controlRev:3,queued:['read the report']};
+ for(const tool of ['bridge_resume','bridge_approve']){
+  const args=tool==='bridge_resume'?{taskId:'task',requestId:'wake'}:{taskId:'task',revision:1,understandingHash:'gate'};
+  for(const invalid of [{...base,controlRev:-1},{...base,queued:[42]},{...base,queued:['字'.repeat(2731)]},
+    {...base,deliveryId:' '},{...base,writeRoots:['.']},...(tool==='bridge_resume'?[{...base,deliveryId:'other'}]:[])]){
+   await assert.rejects(dispatch(tool,{...args,boardDelivery:invalid},context),{code:'INVALID_ARGUMENTS'});
+  }
+ }
+});
 function registryFor(t,token){
  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'bridge-mcp-auth-'));
  t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));

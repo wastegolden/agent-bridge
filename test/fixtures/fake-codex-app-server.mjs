@@ -30,6 +30,8 @@
 
 import { appendFileSync } from 'node:fs';
 
+if (process.argv.length === 2) process.exit(0); // Discovery supplies no app-server command.
+
 const LOG_PATH = process.env.FAKE_APP_SERVER_LOG ?? '';
 const PAGES = process.env.FAKE_APP_SERVER_PAGES === '1';
 const FAIL_METHOD = process.env.FAKE_APP_SERVER_FAIL_METHOD ?? '';
@@ -152,6 +154,12 @@ function handle(message) {
     case 'thread/archive': {
       threadOf(params.threadId).archived = true;
       replyResult(id, {});
+      return;
+    }
+    case 'thread/read': {
+      const thread = threads.get(params.threadId);
+      if (thread && !thread.deleted) replyResult(id, { thread: { id: thread.threadId } });
+      else replyError(id, -32602, `thread not found: ${params.threadId}`);
       return;
     }
     case 'thread/delete': {

@@ -28,7 +28,7 @@ import { appendIndexEvent, readIndex } from '../src/peer/records.mjs';
 import { createPeerServer } from '../src/peer/server.mjs';
 import { sweepRecords } from '../src/peer/sweeper.mjs';
 import { deploy, identityLayout } from '../scripts/deploy-local.mjs';
-import { testDir } from './helpers/test-root.mjs';
+import { makeTestDir, testDir } from './helpers/test-root.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.dirname(HERE);
@@ -396,7 +396,12 @@ test('Antigravity keeps the final result after more than 16 MiB of streamed even
 });
 
 test('bidirectional peer server: claude-code <-> antigravity, webSearch toggle, session resume and delegate token', async (t) => {
-  const root = testDir(t, 'antigravity-server');
+  const root = makeTestDir('antigravity-server');
+  const servers = [];
+  t.after(async () => {
+    for (const server of servers) await server.close();
+    await rm(root, { recursive: true, force: true });
+  });
   const stateDir = path.join(root, 'state');
   const work = path.join(root, 'work');
   await mkdir(work, { recursive: true });
@@ -433,7 +438,7 @@ test('bidirectional peer server: claude-code <-> antigravity, webSearch toggle, 
     bridgeClient,
     startSweepTimer: false,
   });
-  t.after(async () => { await claudeServer.close(); });
+  servers.push(claudeServer);
 
   const caps = await rpc(claudeServer, 'peer_capabilities', {});
   assert.equal(caps.peers.antigravity.enabled, true);
@@ -504,7 +509,7 @@ test('bidirectional peer server: claude-code <-> antigravity, webSearch toggle, 
     jobs: fakeJobs(stateDir),
     startSweepTimer: false,
   });
-  t.after(async () => { await agyServer.close(); });
+  servers.push(agyServer);
 
   const agyCaps = await rpc(agyServer, 'peer_capabilities', {});
   assert.equal(agyCaps.self, 'antigravity');

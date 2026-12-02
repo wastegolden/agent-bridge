@@ -9,6 +9,7 @@
 import { writeFileSync } from 'node:fs';
 
 const argv = process.argv.slice(2);
+if (argv.length === 0) process.exit(0); // No CLI invocation during node --test discovery.
 let rawStdin = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => { rawStdin += chunk; });

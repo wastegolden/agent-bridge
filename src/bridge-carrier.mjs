@@ -23,6 +23,7 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 
 import { bridgeViaHeaders, resolveBridgeCredential } from './bridge-credentials.mjs';
+import { submissionTicketUnavailable } from './board/dsh-binding.mjs';
 import { receiptFilePath } from './watchdog-receipts.mjs';
 import { observeSubmitForWatchdog } from './watchdog.mjs';
 import { isLocalAbsolutePath, normalizeWatchdogConfig, WATCHDOG_CONFIG_ENV } from './watchdog-config.mjs';
@@ -190,6 +191,7 @@ export function createCarrier({
   sidecarSpec = null,
   logger = null,
   watchdogEnabled = true,
+  getSubmissionTicket,
 } = {}) {
   const log = logger ?? createCarrierLogger();
   const state = { config: { enabled: false, reason: 'not loaded' }, armed: 0, refusals: 0, observed: 0 };
@@ -219,9 +221,15 @@ export function createCarrier({
     try {
       token = await resolveCarrierToken({ env, readFileImpl, credentialFile });
       if (token === null) throw new Error('DSH bridge credential unavailable');
+      let boardTicket;
+      if (described?.name === 'bridge_submit' && getSubmissionTicket) {
+        boardTicket = await getSubmissionTicket();
+        if (!boardTicket) throw submissionTicketUnavailable();
+      }
       const response = await fetchImpl(endpoint, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...bridgeViaHeaders(env) },
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...bridgeViaHeaders(env),
+          ...(boardTicket ? { 'X-Agent-Bridge-Board-Ticket':boardTicket } : {}) },
         body: line,
         signal: AbortSignal.timeout(upstreamTimeoutMs),
       });
@@ -238,7 +246,8 @@ export function createCarrier({
     } catch (e) {
       if (described?.hasId === true) {
         const message = token === null ? e.message : String(e.message).split(token).join('[redacted]');
-        stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: described.id, error: { code: -32000, message } })}\n`);
+        stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: described.id, error: { code: -32000, message,
+          ...(e.code === 'BOARD_TICKET_UNAVAILABLE' ? { data: { code: e.code, retryable: true } } : {}) } })}\n`);
         return { replied: true, code: -32000 };
       }
       return { replied: false, code: -32000 };

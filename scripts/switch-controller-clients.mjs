@@ -153,7 +153,7 @@ export async function planClientSwitch(config, options = {}) {
     for (const [name, script] of [['dsh_project', 'bridge.mjs'], ['agent_peer', 'peer-mcp.mjs']]) {
       const prior = manifest.mcpServers[name] ?? {};
       const env = Object.fromEntries(Object.entries(prior.env ?? {}).filter(([key]) => !ROOT_ENV.test(key)));
-      const server = { ...prior, ...template.mcpServers[name], type: 'stdio', command: slash(config.nodePath), args: [slash(path.join(sourceDir, 'bin', script))],
+      const server = { ...prior, ...template.mcpServers[name], type: 'stdio', command: slash(config.nodePath), args: [slash(path.join(sourceDir, 'bin', script)), ...template.mcpServers[name].args.slice(1)],
         env: { ...env, DSH_BRIDGE_CREDENTIAL_FILE: defaults.bridge_credential_file, DSH_BRIDGE_URL: config.bridgeUrl,
           ...(name === 'agent_peer' ? { AGENT_BRIDGE_SELF: 'claude-code', AGENT_PEER_CONFIG: defaults.peer_config } : {}) } };
       for (const key of ['url', 'headers', 'bearer_token_env_var']) delete server[key];
@@ -193,7 +193,7 @@ export async function planClientSwitch(config, options = {}) {
       const prior = value.mcpServers[name] ?? {};
       const base = codexTemplate.mcpServers?.[name];
       if (!object(base)) fail('Deployed Codex MCP template is incomplete.');
-      const server = { ...base, ...prior, command: slash(config.nodePath), args: [slash(path.join(sourceDir, 'bin', script))],
+      const server = { ...base, ...prior, command: slash(config.nodePath), args: [slash(path.join(sourceDir, 'bin', script)), ...base.args.slice(1)],
         env_vars: [...new Set([...(base.env_vars ?? []), ...(prior.env_vars ?? [])])],
         env: { ...Object.fromEntries(Object.entries(prior.env ?? {}).filter(([key]) => !ROOT_ENV.test(key))),
           DSH_BRIDGE_CREDENTIAL_FILE: slash(layout.tokenFiles.codex), DSH_BRIDGE_URL: config.bridgeUrl,

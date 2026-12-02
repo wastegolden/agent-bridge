@@ -44,6 +44,8 @@ before normal operation resumes.
 ```json
 {
   "dataDirectory": "<DSH_HOME>/codex-bridge-v1",
+  "boardStateDir": "<shared peer stateDir>",
+  "boardSubmissionMode": "sibling",
   "ownerId": "codex-bridge-v1",
   "controllers": [
     { "id": "claude-code", "tokenFile": "<private>/credentials/claude-code.token" },
@@ -54,7 +56,15 @@ before normal operation resumes.
 }
 ```
 
-Deployment tooling emits `controllers` and `identityMigrationBackupDirectory` as an
+Set `boardStateDir` to the absolute shared peer `stateDir` when it is separate from
+`dataDirectory`. The host reads workspace and session pins from that directory.
+With an explicit shared directory the host defaults to `boardSubmissionMode: "sibling"`.
+In this mode each submission requires a ticket from the peer MCP. Installed plugin carriers
+use `--sibling-bound` and report a retryable `BOARD_TICKET_UNAVAILABLE` while the peer
+is starting. A standalone DSH host without a peer uses `"standalone"` (the default
+when `boardStateDir` is omitted) and starts the carrier without the flag.
+
+Deployment tooling emits `controllers`, `boardStateDir`, `boardSubmissionMode` and `identityMigrationBackupDirectory` as an
 identity **fragment**: merge that fragment into the existing complete host config
 (keeping `dataDirectory`, `ownerId`, retention, wake and the other host fields). The
 overlap and final configurations used during the upgrade are each complete host configs,

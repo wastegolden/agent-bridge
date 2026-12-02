@@ -12,10 +12,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
 
 import { appendIndexEvent, readIndex } from '../src/peer/records.mjs';
+import { BoardStore } from '../src/board/store.mjs';
+import { createCodexThreadClient } from '../src/peer/codex-threads.mjs';
 import { sweepRecords } from '../src/peer/sweeper.mjs';
 
 const CODEX_ID = '01984de2-8f74-7c91-a3b2-5c5e937cf318';
@@ -143,6 +148,45 @@ function codedError(code, message) {
   return error;
 }
 
+test('uncertain DSH archives reconcile only against the current exact-session status', async () => {
+  await withTempDir(async root => {
+    const stateDir = await makeStateDir(root);
+    const board = new BoardStore({ stateDir });
+    try {
+      const record = path.join(root, 'record.md');
+      await writeFile(record, '# captured');
+      await addRecord(stateDir, record, { recordId: 'uncertain', eligibleAt: NOW, owner: 'codex',
+        sessions: [{ harness: 'dsh', id: CODEX_ID, source: 'task', revision: 1, submittedBy: 'codex' }] });
+      let currentArchive, attempts = 0;
+      const bridge = {
+        ...fakeBridge(),
+        async dossier(taskId, options) {
+          if (options) assert.deepEqual(options, { archiveStatusForSession: CODEX_ID });
+          return { taskId, sessionId: CODEX_ID, currentArchive, archive: { sessionId: CODEX_ID, archived: true, uiHidden: true } };
+        },
+        async archive() { attempts++; throw Error('archive acknowledgement lost'); },
+      };
+      const sweep = () => sweepRecords({ stateDir, bridge, dryRun:false, now:() => NOW });
+      const pin = () => board.db.prepare('SELECT reason FROM session_pins WHERE session_id=?').get(CODEX_ID)?.reason;
+      assert.match((await sweep()).deferred[0].note, /acknowledgement lost/);
+      for (const status of [undefined, { sessionId: CODEX_ID, archived: null }, { sessionId: 'other', archived: false }]) {
+        currentArchive = status;
+        assert.equal((await sweep()).deferred.length, 1);
+        assert.equal(pin(), 'cleanup_claim');
+      }
+      currentArchive = { sessionId: CODEX_ID, archived: false };
+      assert.match((await sweep()).deferred[0].note, /released for retry/);
+      assert.equal(pin(), undefined);
+      assert.equal(attempts, 1);
+      await sweep();
+      currentArchive = { sessionId: CODEX_ID, archived: true };
+      assert.equal((await sweep()).actions[0].state, 'archived');
+      assert.equal(pin(), 'cleaned');
+      assert.equal(attempts, 2);
+    } finally { board.close(); }
+  });
+});
+
 /** Create `<projects>/<project>/<id>.jsonl` (and optionally the sibling `<id>/` directory). */
 async function writeClaudeSession(projects, project, id, { siblingDir = false } = {}) {
   const dir = path.join(projects, project);
@@ -155,6 +199,128 @@ async function writeClaudeSession(projects, project, id, { siblingDir = false } 
   }
   return dir;
 }
+
+test('real sweeps inspect uncertain Codex deletes and release only observed surviving targets', async () => {
+  await withTempDir(async root => {
+    const stateDir = await makeStateDir(root);
+    const board = new BoardStore({ stateDir });
+    const record = path.join(root, 'record.md');
+    const log = path.join(root, 'rpc.jsonl');
+    const fixture = fileURLToPath(new URL('./fixtures/fake-codex-app-server.mjs', import.meta.url));
+    const client = createCodexThreadClient({ executable: process.execPath,
+      spawnImpl: (command, args, opts) => spawn(command, [fixture, ...args], {
+        ...opts, env: { ...opts.env, FAKE_APP_SERVER_LOG: log },
+      }) });
+    try {
+      await writeFile(record, '# captured');
+      await addRecord(stateDir, record, { recordId: 'uncertain', eligibleAt: NOW,
+        sessions: [{ harness: 'codex', id: CODEX_ID, source: 'job' }] });
+      let applied = false, canInspect = false;
+      const options = { stateDir, dryRun: false, now: () => NOW, codexThreads: { ...client,
+        async exists(id) {
+          if (!canInspect) throw codedError('ETIMEDOUT', 'read unavailable');
+          return client.exists(id);
+        },
+        async remove(id) {
+          if (applied) await client.remove(id);
+          throw codedError('ETIMEDOUT', 'delete acknowledgement lost');
+        } } };
+      const pin = () => board.db.prepare('SELECT * FROM session_pins WHERE session_id=?').get(CODEX_ID);
+      assert.match((await sweepRecords(options)).deferred[0].note, /acknowledgement/);
+      const claim = JSON.parse(pin().claim);
+      assert.equal(claim.stage, 'delete');
+      assert.equal(claim.pid, process.pid);
+      assert.ok(claim.holder && claim.host && claim.uncertain);
+      assert.match((await sweepRecords(options)).deferred[0].note, /read unavailable/);
+      assert.deepEqual(JSON.parse(pin().claim), claim);
+      canInspect = true;
+      assert.match((await sweepRecords(options)).deferred[0].note, /released for retry/);
+      assert.equal(pin(), undefined);
+      applied = true;
+      await sweepRecords(options);
+      const recovered = await sweepRecords(options);
+      assert.equal(recovered.actions[0].state, 'deleted');
+      assert.equal(pin().reason, 'cleaned');
+      const methods = (await readFile(log, 'utf8')).trim().split('\n').map(line => JSON.parse(line).method);
+      assert.deepEqual(methods.filter(method => method?.startsWith('thread/')), [
+        'thread/archive', 'thread/read', 'thread/archive', 'thread/delete', 'thread/read',
+      ]);
+    } finally { board.close(); await client.close(); }
+  });
+});
+
+test('sweeper verifies the exact Claude files after a lost filesystem outcome', async () => {
+  await withTempDir(async root => {
+    const stateDir = await makeStateDir(root);
+    new BoardStore({ stateDir }).close();
+    const projects = path.join(root, 'projects');
+    const dir = await writeClaudeSession(projects, 'proj', CLAUDE_ID, { siblingDir: true });
+    const record = path.join(root, 'record.md');
+    await writeFile(record, '# captured');
+    await addRecord(stateDir, record, { recordId: 'cleanup', eligibleAt: NOW,
+      sessions: [{ harness: 'claude-code', id: CLAUDE_ID, source: 'job' }] });
+    const calls = [];
+    const options = { stateDir, dryRun: false, now: () => NOW, claudeProjectsDir: projects,
+      fsImpl: { async rm(file, opts) {
+        calls.push(file);
+        await rm(file, opts);
+        if (file.endsWith('.jsonl')) throw codedError('EBUSY', 'reply lost');
+      } } };
+    assert.match((await sweepRecords(options)).deferred[0].note, /reply lost/);
+    assert.equal((await sweepRecords(options)).actions[0].state, 'deleted');
+    assert.deepEqual(calls, [path.join(dir, CLAUDE_ID), path.join(dir, CLAUDE_ID + '.jsonl')]);
+  });
+});
+
+test('a new sweeper verifies the Antigravity files after the previous claim holder exits mid-delete', async () => {
+  await withTempDir(async root => {
+    const stateDir = await makeStateDir(root);
+    new BoardStore({ stateDir }).close();
+    const conversations = path.join(root, 'conversations');
+    await mkdir(conversations);
+    await writeFile(path.join(conversations, CLAUDE_ID + '.db'), 'fixture');
+    const record = path.join(root, 'record.md');
+    await writeFile(record, '# captured');
+    await addRecord(stateDir, record, { recordId: 'crash', eligibleAt: NOW,
+      sessions: [{ harness: 'antigravity', id: CLAUDE_ID, source: 'job' }] });
+    const module = new URL('../src/peer/sweeper.mjs', import.meta.url).href;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', `
+      import { rm } from 'node:fs/promises';
+      import { sweepRecords } from ${JSON.stringify(module)};
+      await sweepRecords({ stateDir: process.argv[1], antigravityDataDir: process.argv[2], dryRun: false,
+        fsImpl: { async rm(file, options) { await rm(file, options); process.exit(47); } } });
+    `, stateDir, root], { stdio: 'ignore', windowsHide: true });
+    assert.equal((await once(child, 'exit'))[0], 47);
+    const report = await sweepRecords({ stateDir, antigravityDataDir: root, dryRun: false,
+      fsImpl: { rm() { assert.fail('must verify the interrupted delete without replaying it'); } } });
+    assert.equal(report.actions[0].state, 'deleted');
+  });
+});
+
+test('lost DSH archive receipt requires dossier evidence for the exact session before completion', async () => {
+  await withTempDir(async root => {
+    const stateDir = await makeStateDir(root);
+    new BoardStore({ stateDir }).close();
+    const record = path.join(root, 'record.md');
+    await writeFile(record, '# captured');
+    const session = { harness: 'dsh', id: 'session', source: 'task', submittedBy: 'codex', revision: 1 };
+    await addRecord(stateDir, record, { recordId: 'dsh', owner: 'codex', eligibleAt: NOW, sessions: [session] });
+    const dossier = { taskId: 'task', sessionId: 'session', submittedBy: 'codex', archive: null };
+    let archives = 0;
+    const options = { stateDir, dryRun: false, now: () => NOW, bridge: {
+      ...fakeBridge(), async dossier() { return dossier; },
+      async archive() { archives++; throw codedError('ETIMEDOUT', 'archive response lost'); },
+      async cleanup() { assert.fail('verification must be read-only'); },
+    } };
+    assert.match((await sweepRecords(options)).deferred[0].note, /response lost/);
+    assert.match((await sweepRecords(options)).deferred[0].note, /cleanup_claim/);
+    dossier.currentArchive = { archived: true, sessionId: 'another' };
+    assert.match((await sweepRecords(options)).deferred[0].note, /cleanup_claim/);
+    dossier.currentArchive.sessionId = 'session';
+    assert.equal((await sweepRecords(options)).actions[0].state, 'archived');
+    assert.equal(archives, 1);
+  });
+});
 
 // ---------------------------------------------------------------------------
 // dryRun

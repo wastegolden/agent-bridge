@@ -348,6 +348,21 @@ export function createCodexThreadClient({
     return true;
   }
 
+  /** A transport failure, malformed result, or unrelated RPC error cannot prove absence. */
+  async function exists(threadId) {
+    assertOpen();
+    assertThreadId(threadId);
+    try {
+      const result = await call('thread/read', { threadId, includeTurns: false });
+      return result?.thread?.id === threadId ? true : null;
+    } catch (error) {
+      if (error.detail?.rpcCode === -32602 && [
+        `thread not found: ${threadId}`, `no rollout found for thread id ${threadId}`,
+      ].some(message => error.message.endsWith(': ' + message))) return false;
+      throw error;
+    }
+  }
+
   /** Kill the running child (if any) and resolve. Later calls fail with PEER_CODEX_APP_SERVER. */
   async function close() {
     closed = true;
@@ -389,5 +404,5 @@ export function createCodexThreadClient({
     });
   }
 
-  return Object.freeze({ ensureSection, organize, archive, remove, close });
+  return Object.freeze({ ensureSection, organize, archive, remove, exists, close });
 }
