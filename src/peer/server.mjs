@@ -27,14 +27,16 @@
 // (-32602); policy refusals and runtime failures are tool results with isError.
 
 import { randomUUID } from 'node:crypto';
-import { createReadStream, watch } from 'node:fs';
+import { createReadStream, existsSync, watch } from 'node:fs';
 import { stat, readFile } from 'node:fs/promises';
 import { createInterface as readLines } from 'node:readline';
 import path from 'node:path';
+import { hostname } from 'node:os';
 
 import { BoardObservationIndex, createBoardWriter, observeDshEvents, sampleWorkspace, summarizeDshEvents, workspaceEvidence } from '../board/observe.mjs';
 import { BoardStore } from '../board/store.mjs';
-import { submitCommand, getCommandReceipt } from '../board/commands.mjs';
+import { submitCommand, getCommandReceipt, appendCommandReceipt } from '../board/commands.mjs';
+import { assertWorkspaceAvailable, dispatchPreempt, pinPreempt, preemptAdapter } from '../board/preempt.mjs';
 import { assertAdmission, buildWakeInvocation, consumeOwnerCommands, createAttemptWriter, dispatchWake,
   requestParking, routeWakeEvents, settleBoundary } from '../board/wake.mjs';
 import { bridgeEnvValue, bridgeViaHeaders, resolveBridgeCredential } from '../bridge-credentials.mjs';
@@ -240,6 +242,7 @@ export function createPeerServer({
   codexThreadsFactory,
   bridgeClient,
   taskStore = null,
+  preemptBackupRoot,
   fetchImpl = globalThis.fetch,
   now = () => Date.now(),
   startSweepTimer = true,
@@ -442,14 +445,49 @@ export function createPeerServer({
   async function boardControl(name, args) {
     const scope = await boardScope();
     const issuer = JSON.stringify([scope.principal, scope.treeId, scope.parentWorkerId]);
-    if (name === 'board_receipt') return getCommandReceipt(board, { ...scope, commandId: args.commandId, issuer });
+    const lookup = { ...scope, commandId: args.commandId, issuer };
+    if (name === 'board_receipt') {
+      return board.writeTransaction((db, at) => {
+        const tx = { db, writeTransaction: fn => fn(db, at) };
+        const view = getCommandReceipt(tx, lookup);
+        if (!['received','owner_claimed','dispatched','acknowledged','stop_confirmed'].includes(view.receipts.at(-1).status)) return view;
+        const row = db.prepare('SELECT * FROM workers WHERE worker_id=? AND attempt_id=?').get(view.targetWorkerId, view.expectedAttemptId);
+        if (!row) return view;
+        const facts = JSON.parse(row.facts);
+        const p = facts.preempt;
+        if (!p || p.commandId !== args.commandId || (p.ownerHost ?? facts.ownerHost) !== hostname() ||
+            !(p.ownerPid ?? facts.ownerPid) || isProcessAlive(p.ownerPid ?? facts.ownerPid)) return view;
+        db.prepare('UPDATE commands SET consumed=1 WHERE command_id=?').run(args.commandId);
+        p.status = 'owner_offline';
+        db.prepare("UPDATE workers SET state='unknown',facts=?,as_of=? WHERE worker_id=?").run(JSON.stringify(facts), at, row.worker_id);
+        return appendCommandReceipt(tx, { commandId: args.commandId, status:'owner_offline', removePending:true });
+      });
+    }
     const submitted = board.writeTransaction((db, at) => {
       if (scope.parentWorkerId && !db.prepare(`SELECT 1 FROM workers WHERE principal=? AND tree_id=?
         AND worker_id=? AND parent_worker_id=?`).get(scope.principal, scope.treeId, args.targetWorkerId, scope.parentWorkerId)) {
         throw new PeerPolicyError('BOARD_SCOPE_DENIED', 'Commands require a directly created child');
       }
-      return submitCommand({ db, writeTransaction: fn => fn(db, at) },
+      const tx = { db, writeTransaction: fn => fn(db, at) };
+      const fresh = args.action === 'preempt' && !db.prepare('SELECT 1 FROM commands WHERE command_id=?').get(args.commandId);
+      const row = fresh && db.prepare('SELECT * FROM workers WHERE worker_id=? AND principal=? AND tree_id=?')
+        .get(args.targetWorkerId, scope.principal, scope.treeId);
+      if (row) {
+        const facts = JSON.parse(row.facts);
+        facts.capabilities = preemptCapabilities(row.harness, facts);
+        // The mailbox can receipt an unsupported adapter without dispatching a process signal.
+        facts.capabilities.supportedActions = [...new Set([...facts.capabilities.supportedActions,'preempt'])];
+        db.prepare('UPDATE workers SET facts=? WHERE worker_id=?').run(JSON.stringify(facts), row.worker_id);
+      }
+      const view = submitCommand(tx,
         { ...args, ...scope, callerWorkerId: scope.parentWorkerId, issuer });
+      if (row) {
+        const facts = JSON.parse(db.prepare('SELECT facts FROM workers WHERE worker_id=?').get(row.worker_id).facts);
+        facts.capabilities = preemptCapabilities(row.harness, facts);
+        facts.preempt = { commandId:args.commandId, attemptId:row.attempt_id, directory:pinPreempt(tx,row,facts), stopConfirmed:false, status:'received' };
+        db.prepare("UPDATE workers SET facts=?,state='unknown' WHERE worker_id=?").run(JSON.stringify(facts),row.worker_id);
+      }
+      return view;
     });
     drainMailbox();
     return submitted;
@@ -475,15 +513,67 @@ export function createPeerServer({
 
   function dispatchOwnerRequests(requests) {
     for (const input of requests) {
-      if (input.pause) {
-        const work = dshBoundary(input);
+      if (input.pause || input.preempt) {
+        const work = input.preempt ? dispatchPreempt(board,input,{ stop:stopAttempt, backupRoot:preemptBackupRoot }) : dshBoundary(input);
         boundaries.add(work);
         work.then(() => boundaries.delete(work), error => {
           boundaries.delete(work);
-          log({ phase: 'board-pause', code: error.code });
+          log({ phase: input.preempt ? 'board-preempt' : 'board-pause', code: error.code });
         });
       } else void wake(input).catch(error => log({ phase: 'board-wake', code: error.code }));
     }
+  }
+
+  function preemptCapabilities(harness, facts) {
+    const preempt = preemptAdapter(harness, facts);
+    const actions = (facts.capabilities.supportedActions ?? []).filter(action => action !== 'preempt');
+    if (preempt !== 'unsupported') actions.push('preempt');
+    return { ...facts.capabilities, supportedActions: actions, preempt };
+  }
+
+  async function stopAttempt({ harness, facts, principal, expectedAttemptId, targetWorkerId, owner, commandId }) {
+    const adapter = preemptAdapter(harness, facts);
+    if (adapter === 'unsupported') throw new PeerPolicyError('ACTION_UNSUPPORTED', 'No task-level stop API');
+    const scope = await boardScope();
+    if (scope.principal !== principal || owner !== instanceTask) throw new PeerPolicyError('BOARD_SCOPE_DENIED','Owner binding changed');
+    if (adapter === 'peer_cancel') {
+      const job = await jobManager.wait(expectedAttemptId,0);
+      if (job.boardBinding?.owner !== owner || job.boardBinding?.workerId !== targetWorkerId ||
+          job.boardBinding?.principal !== principal || job.target !== harness || job.jobId !== expectedAttemptId) {
+        throw new PeerPolicyError('ACTION_UNSUPPORTED','No owner-managed job for this attempt');
+      }
+      const result = await jobManager.cancel(expectedAttemptId);
+      return { acknowledged:result.cancelRequested === true, stopConfirmed:false };
+    }
+    const taskId = facts.taskId;
+    const { task } = await dshCall('bridge_check',{ taskId, waitMs:0 });
+    if (task?.submittedBy !== principal || task.id !== taskId || task.attemptId !== expectedAttemptId)
+      throw new PeerPolicyError('STALE_ATTEMPT','DSH owner or attempt changed');
+    board.writeTransaction((db, at) => {
+      const row = db.prepare('SELECT * FROM workers WHERE worker_id=? AND attempt_id=? AND owner=?')
+        .get(targetWorkerId,expectedAttemptId,owner);
+      const current = row && JSON.parse(row.facts);
+      if (current?.preempt?.commandId !== commandId || current.preempt.status !== 'dispatched')
+        throw new PeerPolicyError('STALE_ATTEMPT','Board cancellation reservation changed');
+      if (task.sessionId) current.sessionId = task.sessionId;
+      const directory = task.workspace?.path ?? task.cwd;
+      if (directory) current.workspace = { ...current.workspace, path:directory };
+      current.preempt.directory = pinPreempt({ db,writeTransaction:fn=>fn(db,at) },row,current);
+      db.prepare('UPDATE workers SET facts=? WHERE worker_id=?').run(JSON.stringify(current),targetWorkerId);
+    });
+    const result = await dshCall('bridge_cancel',{ taskId, expectedAttemptId, reason:'Board preempt' });
+    if (result.id !== taskId || result.attemptId !== expectedAttemptId || result.submittedBy !== principal)
+      throw new PeerPolicyError('STALE_ATTEMPT','DSH cancellation receipt belongs to another attempt');
+    const acknowledged = result.cancel?.accepted === true || result.cancel?.alreadyFinished === true;
+    // A host job count cannot account for processes detached by an operator command profile.
+    const policy = result.effectivePolicy;
+    const contained = policy?.enforced === true && policy.requested?.allowShell === false &&
+      policy.requested.allowDelegation === false && policy.enforcement?.backgroundJobs === 'denied (no backgroundJobs grant)' &&
+      policy.enforcement.childSessions === 'denied (no childSessions grant)' && !result.project;
+    const stopConfirmed = acknowledged && result.stopConfirmed === true && result.activeJobs === 0 &&
+      result.activeChildren === 0 && result.dispatchPending === false && ['cancelled','failed','completed'].includes(result.status) &&
+      contained && result.cancel.stopConfirmed !== false && !result.cancel.remaining?.length;
+    return { acknowledged, stopConfirmed, evidenceRef: JSON.stringify([taskId,expectedAttemptId]) };
   }
 
   // A real host boundary notification can finish a draining pause without polling or a model turn.
@@ -567,6 +657,7 @@ export function createPeerServer({
           task.submittedBy !== scope.principal || task.attemptId !== previous || task.sessionId !== resumePoint.sessionId) {
         throw new PeerPolicyError('STALE_ATTEMPT', 'DSH task no longer matches its parked binding');
       }
+      assertWorkspaceAvailable(board, task.workspace?.path ?? task.cwd, 'wake');
       const result = await dshCall(tool, args);
       if ((tool === 'bridge_resume' && !result.resume?.accepted) ||
           result.id !== args.taskId || result.submittedBy !== scope.principal) {
@@ -596,7 +687,7 @@ export function createPeerServer({
     } else prompt = buildPeerPreamble(plan) + '\n\n' + prompt;
     const timeoutMs = resumePoint.deadlineAt - now();
     if (timeoutMs <= 0) throw new PeerPolicyError('WAKE_BUDGET_EXHAUSTED', 'Original deadline expired');
-    assertAdmission(board, row.parent_worker_id);
+    assertAdmission(board, row.parent_worker_id, built.invocation.cwd);
     const job = await jobManager.start({ ...allocation, plan, invocation: built.invocation, prompt, env: childEnv,
       boardBinding: { ...previousJob.boardBinding, previous }, workspace: previousJob.workspace,
       bridge: previousJob.bridge, cwd: built.invocation.cwd, sessionIdRequested: built.sessionId,
@@ -616,7 +707,12 @@ export function createPeerServer({
       }
       selected ??= visible;
     }
-    if (name === 'board_capabilities') return board.getWorkerCapabilities({ ...scope, workerId: args.targetWorkerId });
+    if (name === 'board_capabilities') {
+      const row = board.db.prepare('SELECT harness,facts FROM workers WHERE principal=? AND tree_id=? AND worker_id=?')
+        .get(scope.principal,scope.treeId,args.targetWorkerId);
+      if (!row) throw new PeerPolicyError('BOARD_WORKER_NOT_FOUND','Worker not found in scope');
+      return preemptCapabilities(row.harness,JSON.parse(row.facts));
+    }
     if (name === 'board_events') return board.getEvents({ ...scope, ...args, workerIds: selected });
     await Promise.all([...finalProjections.values()].filter(({ binding }) =>
       binding.treeId === scope.treeId && binding.principal === scope.principal &&
@@ -624,6 +720,7 @@ export function createPeerServer({
     const snapshot = board.getSnapshot({ ...scope, workerIds: selected });
     await Promise.all(snapshot.workers.map(async worker => {
       const facts = worker.facts;
+      facts.capabilities = preemptCapabilities(worker.harness, facts);
       if (worker.state === 'running' && facts.ownerPid && !isProcessAlive(facts.ownerPid)) {
         worker.state = 'unknown';
         facts.missingEvidence = [...new Set([...facts.missingEvidence, 'owner'])];
@@ -680,6 +777,10 @@ export function createPeerServer({
         name, arguments: args } }) });
     if (!response.ok) throw new PeerPolicyError('BOARD_UNAVAILABLE', 'DSH observation is unavailable');
     const reply = (await response.json()).result;
+    if (name === 'bridge_cancel' && reply?.isError && reply.content?.some(item =>
+      item.type === 'text' && item.text?.includes('INVALID_ARGUMENTS') && item.text.includes('Unexpected expectedAttemptId'))) {
+      throw new PeerPolicyError('ACTION_UNSUPPORTED','DSH transport does not support attempt-bound cancellation');
+    }
     if (reply?.isError || !reply?.structuredContent) throw new PeerPolicyError('BOARD_UNAVAILABLE', 'DSH request failed');
     return reply.structuredContent;
   }
@@ -840,9 +941,14 @@ export function createPeerServer({
         log({ phase: 'board-binding', code: error.code ?? 'BOARD_UNAVAILABLE' });
       }
     }
+    // A fresh or Board-disabled caller can still share a previously pinned cwd.
+    if (!board && configuredState && existsSync(path.join(stateDir,'board.sqlite'))) {
+      openBoard();
+      if (!board) throw boardError ?? new PeerPolicyError('BOARD_UNAVAILABLE','Workspace pins unavailable');
+    }
     if (board) {
       assertAdmission(board, boardBinding?.parentWorkerId);
-      assertAdmission(board, priorWorkerId);
+      assertAdmission(board, priorWorkerId, invocation.cwd);
     }
     const job = await jobManager.start({
       jobId: allocation.jobId,
@@ -945,7 +1051,16 @@ export function createPeerServer({
         dryRun,
         retry,
         codexThreads,
-        bridge: resolvedBridgeClient ?? null,
+        bridge: resolvedBridgeClient && {
+          ...resolvedBridgeClient,
+          async cleanup(taskId, options) {
+            const dossier = await resolvedBridgeClient.dossier(taskId);
+            openBoard();
+            if (!board) throw boardError ?? new PeerPolicyError('BOARD_UNAVAILABLE','Workspace pins unavailable');
+            assertWorkspaceAvailable(board, dossier?.workspace?.path ?? dossier?.request?.cwd, 'cleanup');
+            return resolvedBridgeClient.cleanup(taskId, options);
+          },
+        },
         claudeProjectsDir: config.records?.claudeProjectsDir ?? null,
         antigravityDataDir: config.records?.antigravityDataDir ?? null,
       });

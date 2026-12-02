@@ -1,7 +1,9 @@
 import path from 'node:path';
+import { hostname } from 'node:os';
 import { Worker, parentPort, workerData } from 'node:worker_threads';
 import { BoardStore } from './store.mjs';
 import { BoardObservationIndex, workspaceEvidence } from './observe.mjs';
+import { assertWorkspaceAvailable, pinPreempt, preemptAdapter } from './preempt.mjs';
 import { acquireSessionPin, releaseSessionPin, claimCommandsForOwner, appendCommandReceipt } from './commands.mjs';
 import { buildInvocation, SESSION_ID_RE } from '../peer/cli.mjs';
 
@@ -67,7 +69,7 @@ function park(tx, w) {
 export function settleBoundary(store, { workerId, attemptId, completed = true, stopped = false }) {
   return transaction(store, tx => {
     const w = worker(tx, workerId);
-    if (w.attempt_id !== attemptId || !['running', 'parking', 'ready'].includes(w.state)) return false;
+    if (w.attempt_id !== attemptId || w.facts.preempt?.attemptId === attemptId || !['running', 'parking', 'ready'].includes(w.state)) return false;
     if (!completed) {
       transition(tx, w, stopped ? 'settled' : 'unknown', (stopped ? 'settled/' : 'unconfirmed/') + attemptId);
       for (const id of [...(w.facts.queue ?? []), ...(w.facts.holds ?? [])]) receipt(tx, id, 'unknown');
@@ -98,6 +100,16 @@ export function consumeOwnerCommands(store, owner) {
       const w = worker(tx, cmd.targetWorkerId);
       if (w.attempt_id !== cmd.expectedAttemptId) {
         receipt(tx, cmd.commandId, 'unknown', 'STALE_ATTEMPT');
+      } else if (cmd.action === 'preempt') {
+        const directory = pinPreempt(tx, w, w.facts);
+        const supported = preemptAdapter(w.harness, w.facts) !== 'unsupported';
+        w.facts.preempt = { attemptId: w.attempt_id, commandId: cmd.commandId, directory,
+          stopConfirmed: false, status: supported ? 'owner_claimed' : 'unsupported', ownerPid: process.pid, ownerHost: hostname() };
+        transition(tx, w, 'unknown', 'preempt/' + cmd.commandId);
+        if (supported) wakes.push({ ...cmd, preempt: true });
+        else receipt(tx, cmd.commandId, 'unsupported', 'ACTION_UNSUPPORTED');
+      } else if (w.facts.preempt?.attemptId === w.attempt_id) {
+        receipt(tx, cmd.commandId, 'unknown', 'WORKSPACE_PINNED');
       } else if (cmd.action === 'queued') {
         (w.facts.queue ??= []).push(cmd.commandId); // immutable text lives in commands.payload
         transition(tx, w, w.state, 'queued/' + cmd.commandId);
@@ -121,7 +133,8 @@ export function consumeOwnerCommands(store, owner) {
   });
 }
 
-export function assertAdmission(store, workerId) {
+export function assertAdmission(store, workerId, cwd) {
+  assertWorkspaceAvailable(store, cwd, 'restart');
   if (workerId && store.db.prepare(`SELECT 1 FROM workers w WHERE worker_id=? AND
     (state IN ('parking','parked','wake_pending','unknown') OR EXISTS
      (SELECT 1 FROM commands WHERE target=w.worker_id AND expected_attempt_id=w.attempt_id AND action='hold' AND consumed=0))`).get(workerId)) {
@@ -193,6 +206,12 @@ export async function dispatchWake(store, { workerId, owner, commandId, boundary
       if (explicit) receipt(tx, commandId, 'unknown', 'INVALID_STATE');
       return null;
     }
+    try { assertWorkspaceAvailable(tx, f.cwd ?? f.workspace?.path ?? f.resumePoint?.cwd, 'wake'); }
+    catch (e) {
+      if (e.code !== 'WORKSPACE_PINNED') throw e;
+      if (explicit) receipt(tx, commandId, 'unknown', e.code);
+      return null;
+    }
     const point = f.resumePoint;
     const delta = acceptedEvents(f, [...(f.wakeEvents ?? []), ...events]);
     const queuedIds = f.queue ?? [];
@@ -237,7 +256,7 @@ function projectAttempt(store, index, record) {
   const id = b.workerId;
   const workspace = record.workspace;
   const sample = { cwd: path.resolve(record.cwd), startedAt: record.startedAt, endedAt: record.endedAt,
-    pid: record.pid, ownerPid: record.ownerPid, mode: record.mode, bridgeState: record.bridge?.state ?? null,
+    pid: record.pid, ownerPid: record.ownerPid, ownerHost: hostname(), mode: record.mode, bridgeState: record.bridge?.state ?? null,
     peerRootTask: record.rootTask, status: record.status, sessionId: record.sessionId, liveSteps: record.liveSteps,
     stdoutBytes: record.stdoutBytes, stderrBytes: record.stderrBytes, workerClaim: record.workerClaim,
     lastVerifiableStep: record.lastVerifiableStep, workspace };
@@ -248,13 +267,22 @@ function projectAttempt(store, index, record) {
   if (!store.db.prepare('SELECT 1 FROM workers WHERE worker_id=?').get(id)) {
     store.upsertWorker({ ...b, workerId: id, harness: record.target, attemptId: record.jobId, controlRev: 0,
       state: 'ready', facts: { ...sample, parkedReason: null, pendingCommands: [], resumePoint: b.resumePoint,
-        capabilities: { observe: true, liveSteps: record.liveSteps, supportedActions: ['queued','hold','wake'],
+        capabilities: { observe: true, liveSteps: record.liveSteps, supportedActions: ['queued','hold','wake','preempt'],
+          preempt: preemptAdapter(record.target, sample),
           resumable: record.target !== 'claude-code' || record.mode === 'delegate' } } });
   }
   transaction(store, tx => {
     const w = worker(tx, id);
     if (w.owner !== b.owner || w.principal !== b.principal || w.tree_id !== b.treeId) return;
     if (w.attempt_id !== record.jobId && !(w.state === 'wake_pending' && b.previous === w.attempt_id)) return;
+    if (w.facts.preempt?.attemptId === record.jobId) {
+      if (record.sessionId && record.sessionId !== w.facts.sessionId) {
+        w.facts.sessionId = record.sessionId;
+        pinPreempt(tx, w, w.facts);
+        transition(tx, w, w.state, 'preempt-session/' + record.jobId);
+      }
+      return;
+    }
     if (['settled','parked','unknown'].includes(w.state)) return;
     Object.assign(w.facts, sample);
     const point = w.facts.resumePoint;

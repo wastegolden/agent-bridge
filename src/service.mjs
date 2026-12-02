@@ -561,13 +561,19 @@ export class BridgeService {
     }
     finally{this.controlBusy.delete(id);}
   }
-  async cancel(id,reason='controller requested'){
-    const task=this.store.get(id);
+  async cancel(id,reason='controller requested',options={}){
+    // The attempt check and durable intent share the same SQLite write lock.
+    // An unguarded legacy cancellation keeps its existing store entry point.
+    const recordIntent=()=>{
+      const task=this.store.get(id);
+      if(options?.expectedAttemptId!==undefined&&task.attemptId!==options.expectedAttemptId)
+        fail('STALE_ATTEMPT','The cancellation targets a superseded attempt');
+      if(!TERMINAL.has(task.status))
+        this.store.update(id,{cancellationRequested:{reason:String(reason??'').slice(0,200),at:Date.now()}});
+      return task;
+    };
+    const task=options?.expectedAttemptId===undefined?recordIntent():this.store.transaction(recordIntent);
     if(TERMINAL.has(task.status))return {...this.view(task),cancel:{accepted:false,alreadyFinished:true}};
-    // A controller cancellation is recorded durably BEFORE it is attempted: a worker
-    // cancelled by the controller must stay cancelled and can never be mistaken for an
-    // ordinary failure that the long-task orchestrator may repair.
-    this.store.update(id,{cancellationRequested:{reason:String(reason??'').slice(0,200),at:Date.now()}});
     // A project waiting between rounds, or held in a pause checkpoint, has no live
     // supervisor session to cancel: the runtime cancels its owned workers and reports
     // whether every stop was proven. A cancel request is never a resume.
@@ -610,9 +616,11 @@ export class BridgeService {
     // attempt, nor a SAME attempt that already settled with a positive stop. Without this
     // fence a late `adapter/unknown-task` from a timeout cancellation can clobber the
     // numeric-zero stop proof a later receipt established (see watchdog-brief.md item 2).
-    const cancelAttemptId=this.store.get(id).attemptId;
+    const cancelAttemptId=task.attemptId;
     try{
-      const outcome=await this.adapter.cancel(this.store.get(id));
+      const cancelTask=this.store.get(id);
+      if(cancelTask.attemptId!==cancelAttemptId)fail('STALE_ATTEMPT','The task advanced before dispatch');
+      const outcome=await this.adapter.cancel(cancelTask);
       if(this.#cancelWriteAllowed(id,cancelAttemptId)){
         if(outcome.stopConfirmed===true&&Array.isArray(outcome.remaining)&&outcome.remaining.length===0&&!this.running.get(id)?.dispatchPending)this.finish(id,{status:'cancelled',text:this.store.get(id).result.text,stopConfirmed:true,activeJobs:0},cancelAttemptId);
         else this.store.update(id,{stopConfirmed:false,cancelRemaining:outcome.remaining??['confirmation unavailable']});
