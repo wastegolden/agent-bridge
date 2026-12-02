@@ -18,6 +18,7 @@ import readline from 'node:readline';
 import { loadPeerConfig } from '../src/peer/config.mjs';
 import { applyLineage, findLedgerAncestor, readProcessTable } from '../src/peer/lineage.mjs';
 import { createPeerServer } from '../src/peer/server.mjs';
+import { serveSubmissionBinding, submissionSocket } from '../src/board/dsh-binding.mjs';
 
 const diagnostic = (record) => process.stderr.write(`${JSON.stringify({ at: new Date().toISOString(), component: 'agent-peer', ...record })}\n`);
 
@@ -41,6 +42,11 @@ const resolveLineage = config
   : null;
 
 const server = createPeerServer({ env: process.env, config, configError, resolveLineage });
+let closeBinding;
+if (config?.bridge && process.env.DSH_BRIDGE_DISABLED !== '1') {
+  try { closeBinding = await serveSubmissionBinding(submissionSocket(), config.stateDir, server.dshSubmissionBinding); }
+  catch (error) { diagnostic({ phase:'board-carrier', code:error.code }); }
+}
 const reader = server.attach({ input: process.stdin, output: process.stdout, createInterface: readline.createInterface });
 let stopping = false;
 const shutdown = async () => {
@@ -48,7 +54,7 @@ const shutdown = async () => {
   stopping = true;
   reader.close();
   // Waits (bounded) for every active peer process to exit and records the outcome.
-  await server.close();
+  await Promise.all([server.close(), closeBinding?.()]);
   process.exit(0);
 };
 process.stdin.on('end', shutdown);

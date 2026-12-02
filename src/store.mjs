@@ -86,7 +86,7 @@ export class TaskStore {
     }catch(error){this.db.close();throw error;}
   }
   transaction(fn) { this.db.exec('BEGIN IMMEDIATE');try{const r=fn();this.db.exec('COMMIT');return r;}catch(e){this.db.exec('ROLLBACK');throw e;} }
-  submit(packet,{submittedBy,via,effectiveModel,preflight,callbackBinding,children,project}={}) {
+  submit(packet,{submittedBy,via,effectiveModel,preflight,callbackBinding,children,project,boardBinding}={}) {
     if(submittedBy===undefined||via===undefined)fail('AUTH_UNAVAILABLE','Submission identity is required',{field:'identity',expected:'configured credential source available'});
     const hash=digest(packet);
     return this.transaction(()=>{
@@ -96,6 +96,10 @@ export class TaskStore {
       const now=Date.now();
       const task={id:randomUUID(),ownerId:this.ownerId,submittedBy,via:clone(via),origin:'codex-bridge',revision:packet.revision,packet,requestHash:hash,status:'queued',phase:'queued',createdAt:now,updatedAt:now,attemptId:randomUUID(),attempt:1,understandingGeneration:0,resultCollected:false,accepted:false,pinned:false,stopConfirmed:true,activeJobs:0,activeChildren:0,children:[],artifactState:packet.role==='implement'?'unresolved':'none',result:{text:'',evidence:[],checks:[],uncertainties:[]},stats:{toolCalls:0},lastEventSeq:0};
       if(effectiveModel)task.effectiveModel=clone(effectiveModel);
+      if(boardBinding){
+        task.boardBinding=clone(boardBinding);
+        task.dispatchPending=false;
+      }
       if(preflight)task.preflight=clone(preflight);
       // The trusted callback target snapshot is resolved from host configuration
       // BEFORE the task exists and is stored immutably here: a later configuration
@@ -118,8 +122,10 @@ export class TaskStore {
   list({projectId,status,includeArchived=false,submittedBy}={}) {return this.db.prepare('SELECT body FROM tasks WHERE owner=? ORDER BY rowid').all(this.ownerId).map(x=>JSON.parse(x.body)).filter(t=>(submittedBy===undefined||t.submittedBy===submittedBy)&&(!projectId||t.packet.projectId===projectId)&&(!status||t.status===status)&&(includeArchived||(!t.archivedAt&&!t.sessionArchivedAt)));}
   update(id,changes) {
     const task=this.get(id);const next=typeof changes==='function'?changes(clone(task)):{...task,...changes};
-    for(const k of ['id','ownerId','origin','requestHash','revision','attemptId','submittedBy','via'])if(!isDeepStrictEqual(next[k],task[k]))fail('IMMUTABLE_IDENTITY',`Cannot replace ${k}`);
-    next.updatedAt=Date.now();this.db.prepare('UPDATE tasks SET body=? WHERE id=? AND owner=?').run(JSON.stringify(next),id,this.ownerId);return clone(next);
+    for(const k of ['id','ownerId','origin','requestHash','revision','attemptId','submittedBy','via','boardBinding'])if(!isDeepStrictEqual(next[k],task[k]))fail('IMMUTABLE_IDENTITY',`Cannot replace ${k}`);
+    next.updatedAt=Date.now();this.db.prepare('UPDATE tasks SET body=? WHERE id=? AND owner=?').run(JSON.stringify(next),id,this.ownerId);
+    if(next.boardBinding)this.onBoardChange?.(id);
+    return clone(next);
   }
   beginAttempt(id,changes={}) {
     const task=this.get(id);
@@ -353,7 +359,13 @@ export class TaskStore {
       return {created:true,task:clone(next)};
     });
   }
-  event(id,event) {this.get(id);const entry={...event,timestamp:event.timestamp??Date.now(),taskId:id};const r=this.db.prepare('INSERT INTO events(task_id,body) VALUES(?,?)').run(id,JSON.stringify(entry));return {...entry,seq:Number(r.lastInsertRowid)};}
+  event(id,event) {
+    const task=this.get(id);
+    const entry={...event,timestamp:event.timestamp??Date.now(),taskId:id};
+    const r=this.db.prepare('INSERT INTO events(task_id,body) VALUES(?,?)').run(id,JSON.stringify(entry));
+    if(task.boardBinding)this.onBoardChange?.(id);
+    return {...entry,seq:Number(r.lastInsertRowid)};
+  }
   events(id,{after=0,limit=100}={}) {this.get(id);if(!Number.isSafeInteger(after)||after<0||!Number.isInteger(limit)||limit<1||limit>1000)fail('INVALID_CURSOR','Invalid event cursor or limit');return this.db.prepare('SELECT seq,body FROM events WHERE task_id=? AND seq>? ORDER BY seq LIMIT ?').all(id,after,limit).map(r=>({...JSON.parse(r.body),seq:r.seq}));}
   close(){if(!this.closed){this.closed=true;this.db.close();}}
 }

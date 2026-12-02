@@ -1,8 +1,8 @@
 import path from 'node:path';
 import { hostname } from 'node:os';
-import { Worker, parentPort, workerData } from 'node:worker_threads';
+import { parentPort, workerData } from 'node:worker_threads';
 import { BoardStore } from './store.mjs';
-import { BoardObservationIndex, workspaceEvidence } from './observe.mjs';
+import { BoardObservationIndex, createProjectionWriter, workspaceEvidence } from './observe.mjs';
 import { assertWorkspaceAvailable, pinPreempt, preemptAdapter } from './preempt.mjs';
 import { acquireSessionPin, releaseSessionPin, claimCommandsForOwner, appendCommandReceipt } from './commands.mjs';
 import { buildInvocation, SESSION_ID_RE } from '../peer/cli.mjs';
@@ -55,7 +55,7 @@ function park(tx, w) {
   const f = w.facts;
   // A Claude turn without a verified session can still cold-start from its local checkpoint.
   const pinId = w.harness === 'antigravity' ? f.resumePoint.initSessionId :
-    f.sessionId || (w.harness === 'claude-code' ? w.attempt_id : null);
+    f.sessionId || (w.harness === 'claude-code' ? w.attempt_id : w.harness === 'dsh' ? f.taskId : null);
   if (!pinId) throw refusal('SESSION_UNVERIFIED', 'Missing session identity at park boundary');
   acquireSessionPin(tx, { harness: w.harness, sessionId: pinId, holder: w.worker_id, reason: 'parked' });
   f.resumePoint = { ...f.resumePoint, pinId, sessionId: f.sessionId, attemptId: w.attempt_id };
@@ -63,6 +63,92 @@ function park(tx, w) {
     f.resumePoint.verified === true && typeof f.sessionId === 'string' && SESSION_ID_RE.test(f.sessionId);
   transition(tx, w, 'parked', 'parked/' + w.attempt_id);
   for (const id of f.holds ?? []) receipt(tx, id, 'acknowledged', null, w.attempt_id);
+}
+
+// DSH owns the task record. Every state below is derived from a committed host
+// snapshot. The Board mailbox and its attempt CAS stay under the same write lock.
+export function projectDshTask(store, task) {
+  const b = task.boardBinding;
+  const id = task.id;
+  if (!b || !store) return;
+  const cwd = task.workspace?.path ?? task.packet?.cwd ?? task.cwd;
+  const route = task.project?.grant?.pause ? 'resume' :
+    task.packet?.understandingRequired && !task.executionApproved ? 'approve' :
+    ['review','investigate'].includes(task.packet?.role ?? task.role) && !task.project ? 'followup' : null;
+  if (!store.db.prepare('SELECT 1 FROM workers WHERE worker_id=?').get(id)) {
+    store.upsertWorker({ ...b, workerId:id, harness:'dsh', controlRev:0, attemptId:task.attemptId, state:'ready',
+      facts:{ taskId:id, ownerPid:b.ownerPid, ownerHost:b.ownerHost, ownerStartedAt:b.ownerStartedAt, cwd,
+        parkedReason:null, pendingCommands:[], lastVerifiableStep:null, workspace:null, missingEvidence:[],
+        capabilities:{ observe:true, supportedActions:[] }, resumePoint:{} } });
+  }
+  return transaction(store, tx => {
+    const w = worker(tx,id), f = w.facts;
+    if (w.principal !== task.submittedBy || w.owner !== b.owner || w.tree_id !== b.treeId) return;
+    if (f.preempt) {
+      if (!f.preempt.handoff || f.preempt.attemptId === task.attemptId) return;
+      delete f.preempt;
+    }
+    const accepted = Number.isFinite(task.dispatchReceiptAt) && task.dispatchPending === false;
+    const stopped = task.stopConfirmed === true && task.activeJobs === 0 && task.activeChildren === 0 && task.dispatchPending === false;
+    const terminal = ['completed','failed','cancelled'].includes(task.status);
+    const pending = f.pendingDelivery;
+    if (w.state === 'wake_pending') {
+      if (!pending) return;
+      const adoption = task.adoptedBoardDelivery;
+      const adopted = adoption?.deliveryId === pending.deliveryId && adoption.controlRev === pending.controlRev && adoption.attemptId === task.attemptId;
+      const continued = [...(task.followups ?? []), ...(task.clarifications ?? [])].some(entry =>
+        entry.attemptId === task.attemptId && (entry.followupId ?? entry.clarificationId) === pending.deliveryId);
+      if (accepted && (adopted || continued) && (task.attemptId !== pending.previous || f.resumePoint.neverDispatched)) {
+        releaseSessionPin(tx,{ harness:'dsh', sessionId:f.resumePoint.pinId, holder:id, reason:'parked' });
+        w.attempt_id = task.attemptId;
+        Object.assign(f, { watermark:pending.watermark, deliveredId:pending.deliveryId, pendingDelivery:null,
+          pendingCommands:(f.pendingCommands ?? []).filter(id=>!pending.ids.includes(id)),
+          parkedReason:null, holds:[], queue:[], wakeEvents:[] });
+        transition(tx,w,'running','adopted/' + pending.deliveryId);
+        for (const commandId of pending.ids) receipt(tx,commandId,'acknowledged',null,task.attemptId);
+      } else {
+        if ((terminal && task.dispatchPending === false) || task.status === 'unknown' || (task.project?.control?.resume?.requestId === pending.deliveryId &&
+            task.project.control.resume.outcome === 'refused')) {
+          transition(tx,w,'unknown','undelivered/' + pending.deliveryId);
+          for (const commandId of pending.ids) receipt(tx,commandId,'unknown','WAKE_UNCONFIRMED');
+        }
+        return;
+      }
+    }
+    const continuedDirectly = w.attempt_id !== task.attemptId && accepted;
+    const endedDirectly = terminal && stopped && f.status !== task.status;
+    if (w.state === 'parked' && (continuedDirectly || endedDirectly)) {
+      // Direct bridge lifecycle tools can also continue or cancel this task.
+      releaseSessionPin(tx,{ harness:'dsh', sessionId:f.resumePoint.pinId, holder:id, reason:'parked' });
+      for (const commandId of f.queue ?? []) receipt(tx,commandId,'unknown','STALE_ATTEMPT');
+      Object.assign(f,{ pendingCommands:(f.pendingCommands ?? []).filter(id=>!f.queue?.includes(id)),
+        holds:[], queue:[], parkedReason:null });
+      w.state='running';
+    }
+    if (w.state === 'parked') return;
+    w.attempt_id = task.attemptId;
+    Object.assign(f, { sessionId:task.sessionId ?? null, cwd, status:task.status, hostStopped:stopped,
+      startedAt:task.startedAt ?? null, endedAt:task.endedAt ?? null, workspace:task.workspace ?? null });
+    f.capabilities = { observe:true, liveSteps:true, supportedActions:route ? ['queued','hold','wake','preempt'] : ['preempt'] };
+    Object.assign(f.resumePoint, { taskId:id, cwd, route, revision:task.revision,
+      understandingHash:task.understandingHash ?? null, attemptId:task.attemptId, sessionId:f.sessionId,
+      neverDispatched:!task.dispatchStarted && !f.sessionId });
+    const isPaused = task.status === 'paused' && task.project?.status === 'paused';
+    const waitingApproval = task.status === 'awaiting_approval';
+    const unclaimed = tx.db.prepare('SELECT 1 FROM commands WHERE target=? AND expected_attempt_id=? AND consumed=0 LIMIT 1')
+      .get(id, task.attemptId);
+    if (stopped && !unclaimed && w.state !== 'parked' && (isPaused || waitingApproval ||
+        (terminal && route === 'followup' && (f.queue?.length || f.holds?.length)))) {
+      f.parkedReason ??= waitingApproval ? 'approval' : isPaused ? 'hold' : 'instruction';
+      park(tx,w);
+    } else {
+      const state = isPaused || task.status === 'pausing' || waitingApproval || w.state === 'parking' ? 'parking' :
+        task.status === 'unknown' || (terminal && !stopped) ? 'unknown' :
+        terminal && !unclaimed ? 'settled' : accepted && task.status !== 'supervising' ? 'running' : 'ready';
+      transition(tx,w,state,'dsh/' + task.attemptId + '/' + task.status + '/' + task.updatedAt);
+    }
+    tx.db.prepare('UPDATE workers SET last_host_event_at=max(coalesce(last_host_event_at,0),?) WHERE worker_id=?').run(task.updatedAt,id);
+  });
 }
 
 // Called at the natural end of the headless turn. It never writes to that turn's stdin.
@@ -95,33 +181,42 @@ export function consumeOwnerCommands(store, owner) {
   const wakes = [];
   if (!store.db.prepare('SELECT 1 FROM commands WHERE owner=? AND consumed=0 LIMIT 1').get(owner)) return wakes;
   return transaction(store, tx => {
-    const commands = claimCommandsForOwner(tx, { owner, limit: Number.MAX_SAFE_INTEGER });
+    const commands = claimCommandsForOwner(tx, { owner });
     for (const cmd of commands) {
       const w = worker(tx, cmd.targetWorkerId);
       if (w.attempt_id !== cmd.expectedAttemptId) {
         receipt(tx, cmd.commandId, 'unknown', 'STALE_ATTEMPT');
       } else if (cmd.action === 'preempt') {
+        if (preemptAdapter(w.harness, w.facts) === 'unsupported') {
+          receipt(tx, cmd.commandId, 'unsupported', 'ACTION_UNSUPPORTED');
+          continue;
+        }
         const directory = pinPreempt(tx, w, w.facts);
-        const supported = preemptAdapter(w.harness, w.facts) !== 'unsupported';
         w.facts.preempt = { attemptId: w.attempt_id, commandId: cmd.commandId, directory,
-          stopConfirmed: false, status: supported ? 'owner_claimed' : 'unsupported', ownerPid: process.pid, ownerHost: hostname() };
+          previousState: w.facts.preempt?.previousState ?? w.state,
+          stopConfirmed: false, status: 'owner_claimed', ownerPid: process.pid, ownerHost: hostname() };
         transition(tx, w, 'unknown', 'preempt/' + cmd.commandId);
-        if (supported) wakes.push({ ...cmd, preempt: true });
-        else receipt(tx, cmd.commandId, 'unsupported', 'ACTION_UNSUPPORTED');
+        wakes.push({ ...cmd, preempt: true });
       } else if (w.facts.preempt?.attemptId === w.attempt_id) {
         receipt(tx, cmd.commandId, 'unknown', 'WORKSPACE_PINNED');
       } else if (cmd.action === 'queued') {
         (w.facts.queue ??= []).push(cmd.commandId); // immutable text lives in commands.payload
         transition(tx, w, w.state, 'queued/' + cmd.commandId);
         receipt(tx, cmd.commandId, 'queued_for_boundary');
+        if (w.harness === 'dsh' && w.facts.hostStopped === true && !w.facts.parkedReason &&
+            ['completed','failed','cancelled','awaiting_approval'].includes(w.facts.status)) {
+          w.facts.parkedReason = w.facts.status === 'awaiting_approval' ? 'approval' : 'instruction';
+          park(tx,w);
+        }
       } else if (cmd.action === 'hold') {
         const wasReady = w.state === 'ready';
         (w.facts.holds ??= []).push(cmd.commandId);
         w.facts.parkedReason = 'hold';
         transition(tx, w, 'parking', 'hold/' + cmd.commandId);
         receipt(tx, cmd.commandId, 'dispatched');
-        if (w.harness === 'dsh' && w.facts.resumePoint?.route === 'resume') {
-          wakes.push({ workerId: w.worker_id, commandId: cmd.commandId, pause: true });
+        if (w.harness === 'dsh') {
+          wakes.push({ workerId: w.worker_id, commandId: cmd.commandId, refreshDsh:true,
+            pause:w.facts.resumePoint?.route === 'resume' });
         } else if (wasReady && !w.facts.pid) {
           settleBoundary(tx, { workerId: w.worker_id, attemptId: w.attempt_id });
         }
@@ -134,10 +229,11 @@ export function consumeOwnerCommands(store, owner) {
 }
 
 export function assertAdmission(store, workerId, cwd) {
-  assertWorkspaceAvailable(store, cwd, 'restart');
+  const controls = store.db.prepare('PRAGMA user_version').get().user_version >= 2;
+  assertWorkspaceAvailable(store, cwd, 'restart', { hasSessionPins: controls });
   if (workerId && store.db.prepare(`SELECT 1 FROM workers w WHERE worker_id=? AND
-    (state IN ('parking','parked','wake_pending','unknown') OR EXISTS
-     (SELECT 1 FROM commands WHERE target=w.worker_id AND expected_attempt_id=w.attempt_id AND action='hold' AND consumed=0))`).get(workerId)) {
+    (state IN ('parking','parked','wake_pending','unknown') ${controls ? `OR EXISTS
+     (SELECT 1 FROM commands WHERE target=w.worker_id AND expected_attempt_id=w.attempt_id AND action='hold' AND consumed=0)` : ''})`).get(workerId)) {
     throw refusal('BOARD_HELD', 'Worker admission is blocked');
   }
 }
@@ -147,12 +243,14 @@ export function buildWakeInvocation({ harness, resumePoint: point, peer, packet,
     const { taskId, revision, understandingHash, route } = point;
     const text = JSON.stringify(packet);
     const requestId = packet.deliveryId;
+    const boardDelivery = { deliveryId:requestId, controlRev:packet.controlRev, queued:packet.queued ?? [] };
     switch (route) {
-      case 'approve': return { tool: 'bridge_approve', args: { taskId, revision, understandingHash } };
+      case 'approve': return { tool: 'bridge_approve', args: { taskId, revision, understandingHash, boardDelivery } };
       case 'clarify': return { tool: 'bridge_clarify', args: { taskId, revision, understandingHash, clarificationId: requestId, text } };
       case 'followup': return { tool: 'bridge_followup', args: { taskId, revision, afterAttemptId: point.attemptId, followupId: requestId, text } };
       case 'pause':
-      case 'resume': return { tool: 'bridge_' + route, args: { taskId, requestId, reason: 'Board controlRev ' + packet.controlRev } };
+      case 'resume': return { tool: 'bridge_' + route, args: { taskId, requestId, reason: 'Board controlRev ' + packet.controlRev,
+        ...(route === 'resume' ? { boardDelivery } : {}) } };
       default: throw refusal('ACTION_UNSUPPORTED', 'Missing DSH wake route');
     }
   }
@@ -223,6 +321,7 @@ export async function dispatchWake(store, { workerId, owner, commandId, boundary
     const remainingBudget = point.deadlineAt == null ? point.remainingBudget ?? null : { ...point.remainingBudget,
       milliseconds: Math.max(0, point.deadlineAt - tx.at) };
     const packet = { deliveryId, controlRev: w.control_rev, delta, queued, remainingBudget };
+    if (w.harness === 'dsh') f.pendingDelivery = { deliveryId, controlRev:w.control_rev, ids, watermark, previous:w.attempt_id };
     transition(tx, w, 'wake_pending', 'dispatch/' + deliveryId);
     for (const id of ids) receipt(tx, id, 'dispatched');
     return { workerId, harness: w.harness, resumePoint: point, packet, watermark, ids, previous: w.attempt_id };
@@ -230,11 +329,14 @@ export async function dispatchWake(store, { workerId, owner, commandId, boundary
   if (!reservation) return false;
   let attemptId, errorCode;
   try {
-    ({ attemptId } = await deliver(reservation));
+    const delivery = await deliver(reservation);
+    if (reservation.harness === 'dsh' && delivery.pending) return true;
+    ({ attemptId } = delivery);
     if (typeof attemptId !== 'string' || !attemptId) throw refusal('WAKE_UNCONFIRMED', 'Missing dispatch evidence');
   } catch (error) { errorCode = error.code ?? 'WAKE_UNCONFIRMED'; }
   transaction(store, tx => {
     const w = worker(tx, workerId);
+    if (reservation.harness === 'dsh' && w.facts.deliveredId === reservation.packet.deliveryId) return;
     if (w.state !== 'wake_pending' || w.attempt_id !== reservation.previous) throw refusal('STALE_ATTEMPT', 'Wake reservation changed');
     if (errorCode) {
       transition(tx, w, 'unknown', 'unknown/' + reservation.packet.deliveryId);
@@ -256,7 +358,7 @@ function projectAttempt(store, index, record) {
   const id = b.workerId;
   const workspace = record.workspace;
   const sample = { cwd: path.resolve(record.cwd), startedAt: record.startedAt, endedAt: record.endedAt,
-    pid: record.pid, ownerPid: record.ownerPid, ownerHost: hostname(), mode: record.mode, bridgeState: record.bridge?.state ?? null,
+    pid: record.pid, ownerPid: record.ownerPid, ownerStartedAt: record.ownerStartedAt, ownerHost: hostname(), mode: record.mode, bridgeState: record.bridge?.state ?? null,
     peerRootTask: record.rootTask, status: record.status, sessionId: record.sessionId, liveSteps: record.liveSteps,
     stdoutBytes: record.stdoutBytes, stderrBytes: record.stderrBytes, workerClaim: record.workerClaim,
     lastVerifiableStep: record.lastVerifiableStep, workspace };
@@ -276,19 +378,22 @@ function projectAttempt(store, index, record) {
     if (w.owner !== b.owner || w.principal !== b.principal || w.tree_id !== b.treeId) return;
     if (w.attempt_id !== record.jobId && !(w.state === 'wake_pending' && b.previous === w.attempt_id)) return;
     if (w.facts.preempt?.attemptId === record.jobId) {
-      if (record.sessionId && record.sessionId !== w.facts.sessionId) {
-        w.facts.sessionId = record.sessionId;
+      if (w.facts.preempt.handoff) return;
+      const newPin = (record.sessionId && record.sessionId !== w.facts.sessionId) ||
+        (record.initSessionId && !w.facts.resumePoint?.initSessionId);
+      if (newPin) {
+        if (record.sessionId) w.facts.sessionId = record.sessionId;
+        if (record.initSessionId) (w.facts.resumePoint ??= {}).initSessionId ??= record.initSessionId;
         pinPreempt(tx, w, w.facts);
-        transition(tx, w, w.state, 'preempt-session/' + record.jobId);
       }
+      if (record.endedAt != null) Object.assign(w.facts, sample);
+      if (newPin || record.endedAt != null) transition(tx, w, w.state, 'preempt/' + record.jobId + '/' + record.status);
       return;
     }
     if (['settled','parked','unknown'].includes(w.state)) return;
     Object.assign(w.facts, sample);
     const point = w.facts.resumePoint;
-    if (record.sessionId && record.lastVerifiableStep?.event === 'init' && record.target === 'antigravity') {
-      point.initSessionId ??= record.sessionId;
-    }
+    if (record.target === 'antigravity') point.initSessionId = record.initSessionId ?? null;
     if (record.target === 'claude-code' && record.status === 'completed' && record.sessionId) {
       point.verified = true;
       point.sessionCwd = record.cwd;
@@ -308,33 +413,25 @@ function projectAttempt(store, index, record) {
 }
 
 export function createAttemptWriter(stateDir) {
-  const thread = new Worker(new URL(import.meta.url), { workerData: { attemptWriter: stateDir } });
-  const pending = [];
-  let stopped;
-  thread.on('message', code => {
-    const { resolve, reject } = pending.shift();
-    if (code) reject(refusal(code, 'Board projection failed')); else resolve();
-    if (!pending.length) thread.unref();
-  });
-  const stop = error => { stopped = error; for (const item of pending.splice(0)) item.reject(error); };
-  thread.on('error', stop);
-  thread.on('exit', () => stop(new Error('Board projection stopped')));
-  thread.unref();
-  return {
-    project(record) {
-      if (stopped) return Promise.reject(stopped);
-      thread.ref();
-      return new Promise((resolve, reject) => { pending.push({ resolve, reject }); thread.postMessage(record); });
-    },
-    close: () => thread.terminate(),
-  };
+  return createProjectionWriter(new URL(import.meta.url), { attemptWriter: stateDir });
 }
 
 if (workerData?.attemptWriter && parentPort) {
-  const store = new BoardStore({ stateDir: workerData.attemptWriter });
-  const index = new BoardObservationIndex(workerData.attemptWriter);
-  parentPort.on('message', record => {
-    try { projectAttempt(store, index, record); parentPort.postMessage(null); }
-    catch (error) { parentPort.postMessage(error.code ?? 'BOARD_UNAVAILABLE'); }
+  let store, index;
+  parentPort.on('message', ({ id, record, close }) => {
+    if (close) {
+      index?.close();
+      store?.close();
+      parentPort.postMessage({ closed: true });
+      parentPort.close();
+      return;
+    }
+    try {
+      store ??= new BoardStore({ stateDir: workerData.attemptWriter });
+      index ??= new BoardObservationIndex(workerData.attemptWriter);
+      projectAttempt(store, index, record);
+      parentPort.postMessage({ id });
+    }
+    catch (error) { parentPort.postMessage({ id, code: error.code ?? 'BOARD_UNAVAILABLE', errcode: error.errcode }); }
   });
 }

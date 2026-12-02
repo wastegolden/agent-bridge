@@ -1,10 +1,11 @@
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { createReadStream, realpathSync } from 'node:fs';
+import { createReadStream, realpathSync, statSync } from 'node:fs';
 import { copyFile, lstat, mkdir, mkdtemp, readFile, readlink, realpath, writeFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
-import { acquireSessionPin, appendCommandReceipt } from './commands.mjs';
+import { acquireSessionPin, appendCommandReceipt, getCommandReceipt, isSessionPinned } from './commands.mjs';
+import { BoardStore } from './store.mjs';
 import { stripBridgeCredentials } from '../bridge-credentials.mjs';
 
 const exec = promisify(execFile);
@@ -31,6 +32,16 @@ export function preemptAdapter(harness, facts) {
     ? 'peer_cancel' : 'unsupported';
 }
 
+// A host job count cannot account for processes detached by an operator command profile.
+export function confirmedDshStop(task) {
+  const policy = task?.effectivePolicy;
+  return task?.stopConfirmed === true && task.activeJobs === 0 && task.activeChildren === 0 &&
+    task.dispatchPending === false && ['cancelled','failed','completed'].includes(task.status) &&
+    policy?.enforced === true && policy.requested?.allowShell === false && policy.requested.allowDelegation === false &&
+    policy.enforcement?.backgroundJobs === 'denied (no backgroundJobs grant)' &&
+    policy.enforcement.childSessions === 'denied (no childSessions grant)' && !task.project;
+}
+
 // Also called at ingress, before an owner has to be alive to claim the command.
 export function pinPreempt(tx, w, facts) {
   const directory = directoryKey(facts.workspace?.path ?? facts.cwd ?? facts.workspace?.cwd ?? facts.resumePoint?.cwd);
@@ -45,16 +56,38 @@ function overlaps(a, b) {
   return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
 }
 
-export function assertWorkspaceAvailable(store, cwd, operation) {
+export function assertWorkspaceAvailable(store, cwd, operation, { includeActivePeers = false, hasSessionPins = true } = {}) {
   const directory = directoryKey(cwd);
   if (!directory) return;
-  const held = store.db.prepare(`SELECT substr(session_id,11) AS directory FROM session_pins
-    WHERE reason='dirty_workspace' AND session_id LIKE 'workspace:%'
-    UNION SELECT json_extract(facts,'$.preempt.directory') FROM workers
+  const pins = hasSessionPins ? `SELECT substr(session_id,11) AS directory FROM session_pins
+    WHERE reason='dirty_workspace' AND session_id LIKE 'workspace:%' UNION ` : '';
+  const held = store.db.prepare(pins + `SELECT json_extract(facts,'$.preempt.directory') AS directory FROM workers
     WHERE json_extract(facts,'$.preempt.stopConfirmed')=0`).all();
-  if (held.some(row => row.directory && (overlaps(row.directory, directory) || overlaps(directory, row.directory)))) {
-    throw error('WORKSPACE_PINNED', operation + ' blocked by workspace preemption');
+  if (includeActivePeers) {
+    const peers = store.db.prepare(`SELECT coalesce(json_extract(facts,'$.workspace.path'),json_extract(facts,'$.cwd'),
+      json_extract(facts,'$.workspace.cwd'),json_extract(facts,'$.resumePoint.cwd')) AS directory
+      FROM workers WHERE harness<>'dsh' AND state IN ('ready','running','parking','wake_pending','unknown')`).all();
+    for (const peer of peers) held.push({ directory: directoryKey(peer.directory) });
   }
+  if (held.some(row => row.directory && (overlaps(row.directory, directory) || overlaps(directory, row.directory)))) {
+    throw error('WORKSPACE_PINNED', operation + ' blocked by an overlapping Board workspace');
+  }
+}
+
+// Runs in the DSH host, which shares the peer Board but has its own TaskStore.
+export function assertTaskWorkspaceAvailable(stateDir, task, operation, targetRepository) {
+  if (!stateDir || !statSync(path.join(stateDir, 'board.sqlite'), { throwIfNoEntry: false })) return;
+  const board = new BoardStore({ stateDir, readOnly: true });
+  try {
+    // A v1 reader has worker observations; v2 introduced session_pins.
+    const hasSessionPins = board.db.prepare('PRAGMA user_version').get().user_version >= 2;
+    if (hasSessionPins && task.sessionId && isSessionPinned(board, { harness: 'dsh', sessionId: task.sessionId })) {
+      throw error('WORKSPACE_PINNED', operation + ' blocked by a Board session pin');
+    }
+    for (const cwd of [task.workspace?.path ?? task.packet?.cwd, targetRepository].filter(Boolean)) {
+      assertWorkspaceAvailable(board, cwd, operation, { includeActivePeers: true, hasSessionPins });
+    }
+  } finally { board.close(); }
 }
 
 // Git emits NUL-separated paths, including newlines and tabs within names.
@@ -145,28 +178,35 @@ export async function preserveWorkspace(cwd, { backupRoot } = {}) {
 
 // All asynchronous completions compare both the physical attempt and the last
 // durable receipt. A retry is a read, even if an owner died after dispatch.
-export async function dispatchPreempt(store, input, { stop, backupRoot } = {}) {
+function advancePreempt(store, input, from, status, { code = null, proof = null, artifact = null } = {}) {
   const { commandId, expectedAttemptId, targetWorkerId, owner } = input;
-  function advance(from, status, { code = null, proof = null, artifact = null } = {}) {
-    return store.writeTransaction((db, at) => {
-      const row = db.prepare(`SELECT w.*, (SELECT status FROM command_receipts WHERE command_id=c.command_id
-        ORDER BY n DESC LIMIT 1) AS receipt FROM commands c JOIN workers w ON w.worker_id=c.target
-        WHERE c.command_id=? AND c.action='preempt' AND c.target=? AND c.owner=w.owner AND c.owner=?
-        AND c.consumed=1 AND c.expected_attempt_id=w.attempt_id AND w.attempt_id=?`)
-        .get(commandId, targetWorkerId, owner, expectedAttemptId);
-      if (!row || row.receipt !== from) return null;
-      const facts = JSON.parse(row.facts);
-      if (facts.preempt?.commandId !== commandId) return null;
-      if (proof) facts.preempt.stopConfirmed = true;
-      if (artifact) facts.preempt.artifact = artifact;
-      facts.preempt.status = code === 'STOP_UNCONFIRMED' ? 'stop_unconfirmed' : status;
-      db.prepare('UPDATE workers SET facts=?,state=?,as_of=? WHERE worker_id=?').run(JSON.stringify(facts),
-        facts.preempt.stopConfirmed ? 'settled' : 'unknown', at, targetWorkerId);
-      appendCommandReceipt({ writeTransaction: fn => fn(db, at) }, { commandId, status, code,
-        evidenceRef: artifact?.backup ?? artifact?.directory ?? proof, removePending: !['dispatched','acknowledged','stop_confirmed'].includes(status) });
-      return { harness: row.harness, principal: row.principal, facts, ...input };
-    });
-  }
+  return store.writeTransaction((db, at) => {
+    const row = db.prepare(`SELECT w.*, (SELECT status FROM command_receipts WHERE command_id=c.command_id
+      ORDER BY n DESC LIMIT 1) AS receipt FROM commands c JOIN workers w ON w.worker_id=c.target
+      WHERE c.command_id=? AND c.action='preempt' AND c.target=? AND c.owner=w.owner AND c.owner=?
+      AND c.consumed=1 AND c.expected_attempt_id=w.attempt_id AND w.attempt_id=?`)
+      .get(commandId, targetWorkerId, owner, expectedAttemptId);
+    if (!row || row.receipt !== from) return null;
+    const facts = JSON.parse(row.facts);
+    if (facts.preempt?.commandId !== commandId) return null;
+    if (proof) facts.preempt.stopConfirmed = true;
+    if (artifact) facts.preempt.artifact = artifact;
+    facts.preempt.status = code === 'STOP_UNCONFIRMED' ? 'stop_unconfirmed' : status;
+    let state = facts.preempt.stopConfirmed ? 'settled' : 'unknown';
+    if (status === 'unsupported') {
+      state = facts.preempt.previousState ?? (facts.parkedReason ? 'parking' : 'running');
+      delete facts.preempt;
+      db.prepare("DELETE FROM session_pins WHERE harness=? AND holder=? AND reason='dirty_workspace'").run(row.harness, targetWorkerId);
+    }
+    db.prepare('UPDATE workers SET facts=?,state=?,as_of=? WHERE worker_id=?').run(JSON.stringify(facts),state,at,targetWorkerId);
+    appendCommandReceipt({ writeTransaction: fn => fn(db, at) }, { commandId, status, code,
+      evidenceRef: artifact?.backup ?? artifact?.directory ?? proof, removePending: !['dispatched','acknowledged','stop_confirmed'].includes(status) });
+    return { harness: row.harness, principal: row.principal, facts, ...input };
+  });
+}
+
+export async function dispatchPreempt(store, input, { stop, backupRoot } = {}) {
+  const advance = (...args) => advancePreempt(store, input, ...args);
   const target = advance('owner_claimed','dispatched');
   if (!target) return;
   let outcome;
@@ -187,4 +227,56 @@ export async function dispatchPreempt(store, input, { stop, backupRoot } = {}) {
     const artifact = await preserveWorkspace(confirmed.facts.preempt.directory, { backupRoot });
     advance('stop_confirmed','artifact_preserved',{ artifact });
   } catch (e) { advance('stop_confirmed','unknown',{ code:e.code ?? 'PRESERVATION_UNVERIFIED' }); }
+}
+
+export async function handoffPreempt(store, lookup, artifactRef, { readTask, backupRoot }) {
+  const view = getCommandReceipt(store, lookup);
+  const { commandId, targetWorkerId, expectedAttemptId } = view;
+  const last = view.receipts.at(-1);
+  if (last.code === 'ARTIFACT_HANDED_OFF') {
+    if (last.evidenceRef !== artifactRef) throw error('ARTIFACT_MISMATCH','This handoff already accepted a different artifact');
+    return { commandId, attemptId:expectedAttemptId, artifactRef, at:last.at };
+  }
+  const row = store.db.prepare('SELECT harness,owner,facts FROM workers WHERE worker_id=? AND attempt_id=?')
+    .get(targetWorkerId, expectedAttemptId);
+  const facts = row && JSON.parse(row.facts);
+  const p = facts?.preempt;
+  if (p?.commandId !== commandId || p.attemptId !== expectedAttemptId) throw error('STALE_ATTEMPT','Preemption no longer owns this attempt');
+  const input = { ...view, owner: row.owner };
+  let status = last.status;
+  if (!p.stopConfirmed && row.harness === 'dsh' && ['unknown','owner_offline'].includes(status) &&
+      view.receipts.some(r => r.status === 'dispatched')) {
+    const task = await readTask(facts.taskId);
+    if (task?.id !== facts.taskId || task.attemptId !== expectedAttemptId || task.submittedBy !== lookup.principal ||
+        !confirmedDshStop(task)) throw error('STOP_UNCONFIRMED','Host has not confirmed this attempt stopped');
+    if (!advancePreempt(store,input,status,'stop_confirmed',{ proof:JSON.stringify([task.id,task.attemptId]) })) {
+      throw error('STALE_ATTEMPT','Preemption changed while verifying the host');
+    }
+    status = 'stop_confirmed';
+  } else if (!p.stopConfirmed) {
+    throw error('STOP_UNCONFIRMED','Missing verified settlement');
+  }
+  if (!p.artifact) {
+    const artifact = await preserveWorkspace(p.directory, { backupRoot });
+    if (!advancePreempt(store,input,status,'artifact_preserved',{ artifact })) throw error('STALE_ATTEMPT','Artifact reservation changed');
+  }
+  return store.writeTransaction((db, at) => {
+    const current = db.prepare('SELECT tree_id,control_rev,facts FROM workers WHERE worker_id=? AND attempt_id=? AND owner=?')
+      .get(targetWorkerId, expectedAttemptId, row.owner);
+    const preempt = current && JSON.parse(current.facts).preempt;
+    if (preempt?.commandId !== commandId || preempt.stopConfirmed !== true || preempt.status !== 'artifact_preserved') {
+      throw error('STALE_ATTEMPT','Settlement or artifact reservation changed');
+    }
+    if (![preempt.artifact.directory, preempt.artifact.backup].includes(artifactRef) ||
+        (preempt.handoff && preempt.handoff.artifactRef !== artifactRef)) throw error('ARTIFACT_MISMATCH','Expected the preserved artifact for this command');
+    if (preempt.handoff) return preempt.handoff;
+    const handoff = { commandId, attemptId:expectedAttemptId, artifactRef, at };
+    db.prepare("UPDATE workers SET facts=json_set(facts,'$.preempt.handoff',json(?)),as_of=? WHERE worker_id=?")
+      .run(JSON.stringify(handoff), at, targetWorkerId);
+    db.prepare("DELETE FROM session_pins WHERE harness=? AND holder=? AND reason='dirty_workspace'").run(row.harness, targetWorkerId);
+    appendCommandReceipt({writeTransaction: fn => fn(db,at)}, {commandId,status:'artifact_preserved',code:'ARTIFACT_HANDED_OFF',evidenceRef:artifactRef});
+    db.prepare("INSERT INTO board_events(tree_id,worker_id,attempt_id,control_rev,at,kind,source_key) VALUES(?,?,?,?,?,'pin',?)")
+      .run(current.tree_id, targetWorkerId, expectedAttemptId, current.control_rev, at, 'handoff/' + commandId);
+    return handoff;
+  });
 }

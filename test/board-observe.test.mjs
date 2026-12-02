@@ -43,7 +43,11 @@ function fixture(t) {
       resolveLineage: options.resolveLineage ?? (async () => applyLineage(env, ancestor)),
       bridgeClient: { controllerIdentity: async () => ({ self: principal }),
         prepareDelegateCredential: async () => ({ principal: { id: principal }, token: 'fixture' }) },
-      jobsFactory: spec => createPeerJobs({ ...spec, lineage: false,
+      jobsFactory: spec => createPeerJobs({ ...spec, lineage: false, logger: options.jobLogger,
+        ownerPid: options.ownerPid, onProgress(record) {
+          options.beforeProject?.(record);
+          return spec.onProgress(record);
+        },
         ownerStartedAt: Math.round(Date.now() - process.uptime() * 1000) - index * 10,
         processStartTime: async () => null,
         spawnImpl() {
@@ -76,8 +80,8 @@ function fixture(t) {
     } };
 }
 
-async function until(read, predicate) {
-  const deadline = Date.now() + 5000;
+async function until(read, predicate, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
   let value;
   do {
     value = await read();
@@ -136,6 +140,24 @@ test('Git counts committed files, staged, unstaged and untracked paths, and flag
     assert.equal(facts.workspace.sharedCwdUnknownAuthor, true);
     assert.ok(facts.missingEvidence.includes('authorship'));
   }
+});
+
+test('settled workspace evidence stays frozen after later edits in the same directory', async t => {
+  const f = fixture(t), srv = f.server();
+  const job = await f.ask(srv, 'antigravity');
+  f.write('tracked', 'edited during attempt');
+  const child = f.children[0];
+  child.stdout.write('{"event":"result","result":{"response":"finished","status":"SUCCESS"}}\n');
+  f.finish(child);
+  const status = async () => (await srv.call('board_status', { workerIds: [job.jobId] })).workers[0];
+  const terminal = await until(status, row => row.state === 'settled');
+  assert.equal(terminal.facts.workspace.unstagedCount, 1);
+  assert.equal(terminal.facts.workspace.untrackedCount, 0);
+  f.write('after-settlement', 'another writer');
+  f.git('add', 'tracked');
+  const later = await status();
+  assert.deepEqual(later.facts.workspace, terminal.facts.workspace);
+  assert.deepEqual(later.facts.missingEvidence, terminal.facts.missingEvidence);
 });
 
 test('Codex frames persist the live session, tool exit and separate worker claim', async t => {
@@ -242,6 +264,68 @@ test('SQLite writer contention leaves CLI streams draining and early session evi
     lock.close();
   }
   await until(async () => (await srv.call('board_status')).workers[0], r => r.facts.stderrBytes === 14);
+});
+
+test('terminal projection catches up after the SQLite busy timeout, with no further CLI event', async t => {
+  const failures = [];
+  const f = fixture(t), srv = f.server('codex', null, { jobLogger(event) {
+    if (event.phase === 'board-progress') failures.push(event.code);
+  } });
+  const job = await f.ask(srv, 'antigravity'), child = f.children[0];
+  const file = path.join(f.config.stateDir, 'jobs', job.jobId, 'job.json');
+  const disk = () => JSON.parse(readFileSync(file));
+  const lock = new DatabaseSync(path.join(f.config.stateDir, 'board.sqlite'));
+  lock.exec('BEGIN IMMEDIATE');
+  try {
+    child.stdout.write('{"event":"init","conversation_id":"late-projection"}\n');
+    child.stdout.write('{"event":"result","result":{"response":"finished","status":"SUCCESS"}}\n');
+    child.stderr.write('last bytes');
+    f.finish(child);
+    await until(disk, r => r.status === 'completed' && !!r.boardProjectionPending);
+    await until(() => failures, errors => errors.filter(code => code === 'ERR_SQLITE_ERROR').length >= 3, 40_000);
+    assert.equal(lock.prepare('SELECT state FROM workers WHERE worker_id=?').get(job.jobId).state, 'running');
+  } finally {
+    lock.exec('ROLLBACK');
+    lock.close();
+  }
+  await until(disk, r => !r.boardProjectionPending, 15_000);
+  const [row] = (await srv.call('board_status', { workerIds: [job.jobId] })).workers;
+  assert.deepEqual([row.state, row.facts.status, row.facts.stderrBytes, row.facts.sessionId],
+    ['settled', 'completed', 10, 'late-projection']);
+  assert.equal(row.facts.lastVerifiableStep.event, 'result');
+});
+
+test('an authenticated restarted owner rebuilds a failed terminal projection from the real job journal', async t => {
+  const f = fixture(t);
+  const original = f.server('codex', null, { ownerPid: 0x7ffffffe, beforeProject(record) {
+    if (record.endedAt != null) throw Object.assign(new Error('writer unavailable'), { code: 'BOARD_UNAVAILABLE' });
+  } });
+  const job = await f.ask(original, 'antigravity');
+  f.children[0].stdout.write('{"event":"result","result":{"response":"finished","status":"SUCCESS"}}\n');
+  f.finish(f.children[0]);
+  await original.call('peer_check', { jobId: job.jobId, waitMs: 5000 });
+  const disk = () => JSON.parse(readFileSync(path.join(f.config.stateDir, 'jobs', job.jobId, 'job.json')));
+  assert.ok(disk().boardProjectionPending);
+  await original.close();
+  const restarted = f.server();
+  const blocker = new DatabaseSync(path.join(f.config.stateDir, 'board.sqlite'));
+  blocker.exec('BEGIN IMMEDIATE');
+  try {
+    await assert.rejects(restarted.call('board_command', { commandId: 'locked-open', targetWorkerId: job.jobId,
+      expectedAttemptId: job.jobId, expectedControlRev: 0, action: 'hold', payload: {} }), { code: 'BOARD_UNAVAILABLE' });
+  } finally {
+    blocker.exec('ROLLBACK');
+    blocker.close();
+  }
+  const db = new DatabaseSync(path.join(f.config.stateDir, 'board.sqlite'), { readOnly: true });
+  try {
+    const state = () => db.prepare('SELECT state FROM workers WHERE worker_id=?').get(job.jobId).state;
+    await restarted.call('board_status');
+    assert.equal(state(), 'running');
+    await f.ask(restarted, 'claude-code');
+    assert.equal(state(), 'settled');
+    assert.equal(disk().boardProjectionPending, undefined);
+  } finally { db.close(); }
 });
 
 test('recovery projects a lost peer as unknown with missing owner evidence', async t => {

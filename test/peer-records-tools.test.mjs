@@ -20,13 +20,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { normalizePeerConfig } from '../src/peer/config.mjs';
 import { createPeerJobs } from '../src/peer/jobs.mjs';
+import { applyLineage } from '../src/peer/lineage.mjs';
 import { readIndex } from '../src/peer/records.mjs';
 import { createPeerServer } from '../src/peer/server.mjs';
 
@@ -268,6 +269,68 @@ test('the thread section and the name prefix are configurable and null disables 
 // record_closeout, record_list, cleanup_run
 // ---------------------------------------------------------------------------
 
+test('closeout selects each stored peer binding and recovers only the originating root session after restart', async () => {
+  await withPeer({ codex: { threadSection: null } }, async ({ server: peerOnly, config, project }) => {
+    const ask = (server, rootTask) => server.call('peer_ask', {
+      target: 'codex', mode: 'review', prompt: 'review native session recovery', cwd: project, waitMs: 20_000,
+      ...(rootTask ? { rootTask } : {}),
+    });
+    const input = { title: 'Recovery', outcome: 'accepted', conclusion: 'Reviewed.', projectRoot: project };
+    const old = (await ask(peerOnly, 'same-task-label')).job;
+    assert.equal(old.status, 'completed');
+    assert.equal(old.boardBinding, undefined);
+
+    const open = (nativeSession, principal) => createPeerServer({
+      config, env: { AGENT_BRIDGE_SELF: 'claude-code', CLAUDE_CODE_SESSION_ID: nativeSession },
+      bridgeClient: { ...makeBridge(), controllerIdentity: async () => ({ self: principal }) },
+      resolveLineage: async env => applyLineage(env, null), startSweepTimer: false,
+      jobsFactory: spec => createPeerJobs({ ...spec, spawnImpl: fakeSpawn }),
+    });
+    const original = open(CLAUDE_SESSION, 'alice');
+    let named, implicit;
+    try {
+      named = (await ask(original, 'same-task-label')).job;
+      implicit = (await ask(original)).job;
+      assert.equal(named.boardBinding.version, 2);
+      assert.equal(named.status, 'completed');
+      assert.equal(implicit.status, 'completed');
+    } finally {
+      await original.close();
+    }
+    // Real Board rows now coexist with the old, unbound peer job.
+    const legacy = await peerOnly.call('record_closeout', { ...input, rootTask: 'same-task-label' });
+    assert.deepEqual(legacy.sessions.map(s => s.source), [old.jobId]);
+
+    const selected = { ...input, peerJobIds: [named.jobId], rootTask: named.rootTask };
+    for (const [session, principal] of [[CODEX_SESSION, 'alice'], [CLAUDE_SESSION, 'bob']]) {
+      const foreign = open(session, principal);
+      try {
+        await assert.rejects(foreign.call('record_closeout', selected), { code: 'BOARD_SCOPE_DENIED' });
+      } finally {
+        await foreign.close();
+      }
+    }
+    const resumed = open(CLAUDE_SESSION, 'alice');
+    try {
+      const explicit = await resumed.call('record_closeout', selected);
+      assert.deepEqual(explicit.sessions.map(s => s.source), [named.jobId]);
+      const discovered = await resumed.call('record_closeout', input);
+      assert.deepEqual(discovered.sessions.map(s => s.source), [implicit.jobId]);
+      assert.match(await readFile(discovered.path, 'utf8'), /review native session recovery/);
+      // Versionless bound jobs recorded only the old live tree. A restart
+      // cannot establish ownership of that tree from the public task label.
+      const ledger = path.join(config.stateDir, 'jobs', named.jobId, 'job.json');
+      const historical = JSON.parse(await readFile(ledger, 'utf8'));
+      delete historical.boardBinding.version;
+      delete historical.boardBinding.rootSession;
+      await writeFile(ledger, JSON.stringify(historical));
+      await assert.rejects(resumed.call('record_closeout', selected), { code: 'BOARD_SCOPE_DENIED' });
+    } finally {
+      await resumed.close();
+    }
+  });
+});
+
 test('record_closeout writes the record, record_list shows it and cleanup_run sweeps it after the window', async () => {
   const threads = makeThreadsFactory();
   const bridge = makeBridge();
@@ -441,7 +504,7 @@ test('a read-only claude-code peer runs with --no-session-persistence and cannot
 
 test('the record tools are advertised in the catalog and validate their arguments', async () => {
   await withPeer({}, async ({ server }) => {
-    assert.deepEqual(server.tools.map((tool) => tool.name), ['peer_capabilities', 'peer_ask', 'peer_check', 'peer_result', 'peer_cancel', 'peer_list', 'board_status', 'board_events', 'board_capabilities', 'board_command', 'board_receipt', 'record_closeout', 'record_list', 'cleanup_run']);
+    assert.deepEqual(server.tools.map((tool) => tool.name), ['peer_capabilities', 'peer_ask', 'peer_check', 'peer_result', 'peer_cancel', 'peer_list', 'board_status', 'board_events', 'board_capabilities', 'board_command', 'board_receipt', 'board_handoff', 'record_closeout', 'record_list', 'cleanup_run']);
     const closeout = server.tools.find((tool) => tool.name === 'record_closeout');
     assert.deepEqual(closeout.inputSchema.required, ['title', 'outcome', 'conclusion']);
     assert.deepEqual(closeout.inputSchema.properties.outcome.enum, ['accepted', 'failed', 'disputed', 'unresolved']);

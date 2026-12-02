@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { BoardStore } from '../src/board/store.mjs';
 import {
-  acquireSessionPin, appendCommandReceipt, claimCommandsForOwner, finishSessionCleanup, getCommandReceipt,
+  acquireSessionPin, appendCommandReceipt, claimCommandsForOwner, COMMAND_CLAIM_LIMIT, finishSessionCleanup, getCommandReceipt,
   isSessionPinned, markOwnerOffline, releaseSessionPin, submitCommand, tryClaimSessionCleanup,
 } from '../src/board/commands.mjs';
 import { makeTestDir } from './helpers/test-root.mjs';
@@ -49,6 +49,13 @@ test('new and migrated v2 databases preserve observations, cursors and referenti
   const expected = ['board_events', 'command_receipts', 'commands', 'session_pins', 'workers'];
   assert.deepEqual(tables(), expected);
   assert.equal(db.prepare('PRAGMA user_version').get().user_version, 2);
+  assert.match(db.prepare("SELECT sql FROM sqlite_schema WHERE name='commands_unconsumed'").get().sql, /WHERE consumed=0/i);
+  db.exec('DROP INDEX commands_unconsumed; ALTER TABLE session_pins DROP COLUMN claim');
+  f.open(true);
+  assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='commands_unconsumed'").get(), undefined);
+  f.open();
+  assert.equal(db.prepare("SELECT partial FROM pragma_index_list('commands') WHERE name='commands_unconsumed'").get().partial, 1);
+  assert.equal(db.prepare("SELECT name FROM pragma_table_info('session_pins') WHERE name='claim'").get().name, 'claim');
   store.upsertWorker(worker);
   store.appendEvent({ treeId: scope.treeId, workerId: worker.workerId, controlRev: 0,
     attemptId: worker.attemptId, kind: 'worker', sourceKey: 'host/1' });
@@ -178,6 +185,17 @@ test('offline marking consumes only an unclaimed command for the expected owner'
   assert.deepEqual(getCommandReceipt(store, command).receipts.map(r => r.status), ['received', 'owner_offline']);
   assert.deepEqual(store.getSnapshot(scope).workers[0].facts.pendingCommands, []);
   assert.deepEqual(store.getEvents(scope).events.map(e => e.kind), ['command', 'receipt']);
+});
+
+test('a large requested batch cannot claim beyond the mailbox cap', t => {
+  const store = fixture(t).open();
+  store.upsertWorker(worker);
+  for (let i = 0; i < COMMAND_CLAIM_LIMIT + 2; i++) {
+    submitCommand(store, { ...command, commandId: String(i), expectedControlRev: i });
+  }
+  const first = claimCommandsForOwner(store, { owner: worker.owner, limit: Number.MAX_SAFE_INTEGER });
+  assert.deepEqual(first.map(c => c.commandId), Array.from({ length: COMMAND_CLAIM_LIMIT }, (_, i) => String(i)));
+  assert.equal(claimCommandsForOwner(store, { owner: worker.owner }).length, 2);
 });
 
 test('an event write failure rolls back mailbox, revision, receipts and pending IDs', t => {

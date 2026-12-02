@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
+import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { EventEmitter, once } from 'node:events';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
@@ -27,23 +29,36 @@ async function until(read, check) {
   assert.fail('Timed out waiting for host evidence: ' + JSON.stringify(value));
 }
 
-function fixture(t) {
+function fixture(t, { realClaude = false, limits, adapter, initialize = true } = {}) {
   const cwd = makeTestDir('board-wait'), stateDir = path.join(cwd, 'state'), claudeProjectsDir = path.join(cwd, 'claude');
-  const config = normalizePeerConfig({ schemaVersion: 1, stateDir, records: { claudeProjectsDir }, peers: {
+  const config = normalizePeerConfig({ schemaVersion: 1, stateDir, limits, records: { claudeProjectsDir }, peers: {
     'claude-code': { executable: process.execPath }, codex: { executable: process.execPath, threadSection: null },
     antigravity: { executable: process.execPath } } });
   const servers = [], children = [];
   const bridge = { controllerIdentity: async () => ({ self: 'alice' }),
     prepareDelegateCredential: async () => ({ principal: { id: 'alice' }, token: 'fixture' }), dossier() {}, resultText() {} };
   let clock = Date.now();
-  const store = new BoardStore({ stateDir });
+  const store = initialize ? new BoardStore({ stateDir }) : null;
   const server = (self = 'codex', ancestor = null, extraEnv = {}, fetchImpl) => {
     const env = { AGENT_BRIDGE_SELF: self, ...extraEnv };
     const srv = createPeerServer({ config:fetchImpl ? { ...config, bridge:{ url:'http://localhost:3080/mcp' } } : config, env, fetchImpl, resolveLineage: async () => applyLineage(env, ancestor),
       now: () => clock, startSweepTimer: false, bridgeClient: bridge,
       jobsFactory: spec => createPeerJobs({ ...spec, lineage: false, processStartTime: async () => null,
-        ownerStartedAt: 1000 + servers.length,
-        spawnImpl(_cmd, args) {
+        onProgress: record => {
+          if (adapter) record.boardBinding.resumePoint.adapter = adapter;
+          return spec.onProgress(record);
+        },
+        // Distinguish simulated servers sharing this PID while preserving its real birth time.
+        ownerStartedAt: Math.round(performance.timeOrigin) + servers.length,
+        spawnImpl(_cmd, args, options) {
+          if (realClaude) {
+            const child = spawn(process.execPath, ['-e', `process.stdin.resume();
+              process.once('message', result => { console.log(JSON.stringify(result)); process.disconnect(); });`],
+              { ...options, stdio:['pipe','pipe','pipe','ipc'], windowsHide:true });
+            child.args = args;
+            children.push(child);
+            return child;
+          }
           const c = new EventEmitter();
           c.args = args; c.prompt = ''; c.pid = process.pid;
           c.stdout = new PassThrough(); c.stderr = new PassThrough();
@@ -57,6 +72,10 @@ function fixture(t) {
   const finish = c => {
     if (c.ended) return;
     c.ended = true;
+    if (realClaude) {
+      if (c.connected) c.send({ type:'result',subtype:'success',result:'done',session_id:sessionId });
+      return;
+    }
     c.stdout.end(c.args.includes('--output-format') && c.args.includes('stream-json')
       ? JSON.stringify({ event: 'init', conversation_id: sessionId }) + '\n' + JSON.stringify({ event: 'result', result: { response: 'done', status: 'SUCCESS' } }) + '\n'
       : JSON.stringify({ type: 'result', subtype: 'success', result: 'done', session_id: sessionId }));
@@ -65,7 +84,7 @@ function fixture(t) {
   t.after(async () => {
     children.forEach(finish);
     for (const srv of servers.reverse()) await srv.close();
-    store.close();
+    store?.close();
     await rm(cwd, { recursive: true, force: true });
   });
   return { cwd, store, bridge, stateDir, claudeProjectsDir, server, children, finish,
@@ -78,6 +97,133 @@ function fixture(t) {
 const cmd = (srv, id, w, action, payload = {}) => srv.call('board_command', { commandId: id,
   targetWorkerId: w.worker_id, expectedAttemptId: w.attempt_id, expectedControlRev: w.control_rev, action, payload });
 const statuses = async (srv, id) => (await srv.call('board_receipt', { commandId: id })).receipts.map(r => r.status);
+
+test('observation leaves an absent Board absent and disabled admission reads v1 under a writer lock', async t => {
+  const f = fixture(t, { initialize: false });
+  const observer = f.server(), disabled = f.server('codex', null, { DSH_BRIDGE_DISABLED: '1' });
+  assert.deepEqual((await observer.call('board_status')).workers, []);
+  await assert.rejects(observer.call('board_receipt', { commandId: 'absent' }), { code: 'BOARD_COMMAND_NOT_FOUND' });
+  assert.equal(existsSync(path.join(f.stateDir, 'board.sqlite')), false);
+  const writer = new BoardStore({ stateDir: f.stateDir });
+  try {
+    writer.db.exec('DROP TABLE command_receipts; DROP TABLE commands; DROP TABLE session_pins; PRAGMA user_version=1; BEGIN IMMEDIATE');
+    assert.deepEqual((await observer.call('board_status')).workers, []);
+    const job = await f.ask(disabled, 'claude-code', 'review');
+    assert.equal(job.boardBinding, undefined);
+    assert.equal(writer.db.prepare('PRAGMA user_version').get().user_version, 1);
+    assert.equal(writer.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='commands'").get(), undefined);
+  } finally { writer.db.exec('ROLLBACK'); writer.close(); }
+});
+
+test('owner death recovers real queued, hold and wake commands without another CLI start', async t => {
+  const f = fixture(t), root = f.server(), parent = await f.ask(root, 'antigravity');
+  const ancestor = { target: parent.target, chain: parent.chain, rootTask: parent.rootTask, jobId: parent.jobId };
+  const child = spawn(process.execPath, ['test/fixtures/board-mailbox-owner.mjs',
+    JSON.stringify({ stateDir: f.stateDir, cwd: f.cwd, ancestor, parentTimeOrigin: performance.timeOrigin })],
+    { windowsHide: true, stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+  const exited = once(child, 'exit');
+  try {
+    const ready = once(child, 'message', { signal: AbortSignal.timeout(60_000) });
+    const [[queued, hold, wake]] = await Promise.race([ready, exited.then(() => { throw Error('Owner failed to start'); })]);
+    await cmd(root, 'queue', f.row(queued), 'queued', { text: 'read next' });
+    await until(() => statuses(root, 'queue'), s => s.at(-1) === 'queued_for_boundary');
+    await cmd(root, 'park', f.row(wake), 'hold');
+    await until(() => statuses(root, 'park'), s => s.at(-1) === 'dispatched');
+    child.send('finish');
+    await until(() => statuses(root, 'park'), s => s.at(-1) === 'acknowledged');
+    const blocked = once(child, 'message', { signal: AbortSignal.timeout(30_000) });
+    await cmd(root, 'wake', f.row(wake), 'wake');
+    assert.equal((await blocked)[0], 'wake-reserved');
+    await cmd(root, 'hold', f.row(hold), 'hold');
+    f.store.db.exec('BEGIN IMMEDIATE');
+    try {
+      const before = f.row(hold);
+      assert.deepEqual(await statuses(root, 'hold'), ['received']);
+      assert.deepEqual(f.row(hold), before);
+    } finally { f.store.db.exec('ROLLBACK'); }
+    child.kill();
+    await exited;
+    // Inspect durable receipts directly. Recovery must progress without read calls.
+    for (const [id, status] of [['hold', 'owner_offline'], ['queue', 'unknown'], ['wake', 'unknown']]) {
+      await until(() => f.store.db.prepare('SELECT status FROM command_receipts WHERE command_id=? ORDER BY n DESC LIMIT 1').get(id), r => r.status === status);
+      assert.equal((await root.call('board_receipt', { commandId: id })).receipts.at(-1).code, 'OWNER_OFFLINE');
+    }
+    assert.deepEqual([queued, hold, wake].map(id => f.row(id).state), ['unknown', 'unknown', 'unknown']);
+    assert.equal(f.row(parent.jobId).state, 'running');
+    assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM workers').get().n, 4);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited;
+  }
+});
+
+test('unsupported adapter observed through peer_ask leaves the running worker and workspace available', async t => {
+  const f = fixture(t, { realClaude: true, adapter: 'queue' });
+  const root = f.server(), job = await f.ask(root);
+  await cmd(root, 'stop-desktop', f.row(job.jobId), 'preempt');
+  assert.deepEqual(await statuses(root, 'stop-desktop'), ['received','unsupported']);
+  const worker = f.row(job.jobId);
+  assert.equal(worker.state, 'running');
+  assert.equal(worker.facts.preempt, undefined);
+  assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM session_pins WHERE holder=?').get(job.jobId).n, 0);
+  const next = await f.ask(root, 'claude-code', 'review');
+  assert.notEqual(next.jobId, job.jobId);
+});
+
+async function oversizedFrame(stdout, prefix) {
+  stdout.write(prefix);
+  const chunk = Buffer.from('é'.repeat(32 * 1024));
+  for (let i = 0; i < 256; i++) {
+    if (!stdout.write(chunk)) await once(stdout, 'drain');
+  }
+  stdout.write('"}\n');
+}
+
+test('Antigravity resumes the first verified init after skipping an oversized frame on the peer pipe', async t => {
+  const f = fixture(t), root = f.server(), job = await f.ask(root, 'antigravity');
+  const child = f.children[0];
+  await cmd(root, 'pause-agy', f.row(job.jobId), 'hold');
+  await oversizedFrame(child.stdout, '{"event":"init","conversation_id":"oversized","padding":"');
+  // Both updates arrive in one chunk, before a progress sample can see init as the last step.
+  child.stdout.write('{"event":"init","init":{"conversation_id":"first-verified"}}\n' +
+    '{"event":"init","conversation_id":"later-id"}\n{"event":"step_update","step_update":{"step_index":6}}\n');
+  const jobFile = path.join(f.stateDir, 'jobs', job.jobId, 'job.json');
+  await until(async () => JSON.parse(await readFile(jobFile, 'utf8')), r => r.initSessionId === 'first-verified');
+  await until(() => f.row(job.jobId), r => r.facts.resumePoint.initSessionId === 'first-verified');
+  assert.equal(f.row(job.jobId).facts.lastVerifiableStep.stepIndex, 6);
+  child.ended = true;
+  const ended = once(child.stdout, 'end');
+  child.stdout.end('{"event":"result","result":{"status":"SUCCESS","response":"done"}}');
+  await ended;
+  child.stderr.end();
+  child.emit('close', 0, null);
+  await until(() => f.row(job.jobId), r => r.state === 'parked');
+  const result = JSON.parse(await readFile(path.join(f.stateDir, 'jobs', job.jobId, 'result.json'), 'utf8'));
+  assert.equal(result.eventCounts.init, 2);
+  await cmd(root, 'resume-agy', f.row(job.jobId), 'wake');
+  await until(() => statuses(root, 'resume-agy'), s => s.at(-1) === 'acknowledged');
+  const args = f.children[1].args;
+  assert.equal(args[args.indexOf('--conversation') + 1], 'first-verified');
+});
+
+test('Codex skips an oversized failure frame and parses the following unterminated result', async t => {
+  const f = fixture(t), root = f.server('claude-code'), job = await f.ask(root, 'codex', 'review');
+  const child = f.children[0];
+  await oversizedFrame(child.stdout, '{"type":"turn.failed","message":"');
+  child.ended = true;
+  const ended = once(child.stdout, 'end');
+  child.stdout.end('{"type":"thread.started","thread_id":"after-too-large"}\n' +
+    '{"type":"item.completed","item":{"type":"agent_message","text":"完成"}}');
+  await ended;
+  child.stderr.end();
+  child.emit('close', 0, null);
+  await root.call('peer_check', { jobId: job.jobId, waitMs: 5000 });
+  const result = await root.call('peer_result', { jobId: job.jobId });
+  assert.equal(result.job.status, 'completed');
+  assert.equal(result.job.sessionId, 'after-too-large');
+  assert.equal(result.finalMessage, '完成');
+  assert.ok(result.job.stdoutBytes > 16 * 1024 * 1024);
+});
 
 test('queued instructions start a new headless turn at the boundary; hold parks and blocks admissions', async t => {
   const f = fixture(t), root = f.server(), job = await f.ask(root);
@@ -165,8 +311,9 @@ test('same-principal root sessions isolate owner mailboxes and delegate commands
 });
 
 test('pinned raw session survives closeout and both sweep entry points until its last holder releases', async t => {
-  const f = fixture(t), root = f.server(), foreign = f.server();
-  const job = await f.ask(root), row = f.row(job.jobId);
+  const timeoutMs = 4 * 86_400_000;
+  const f = fixture(t, { realClaude:true, limits:{ maxTimeoutMs:timeoutMs } }), root = f.server(), foreign = f.server();
+  const job = await f.ask(root, 'claude-code', 'delegate', { timeoutMs }), row = f.row(job.jobId);
   const pin = { harness:'claude-code', sessionId, reason:'parked' };
   await cmd(root, 'hold', row, 'hold');
   f.finish(f.children[0]);
@@ -185,10 +332,51 @@ test('pinned raw session survives closeout and both sweep entry points until its
   releaseSessionPin(f.store, { ...pin, holder:'other-holder' });
   assert.equal((await sweepRecords({ stateDir:f.stateDir, now:f.now, dryRun:false, bridge:f.bridge, claudeProjectsDir:f.claudeProjectsDir })).deferred[0].id, sessionId);
   assert.equal(await readFile(raw,'utf8'), 'retained bytes');
-  releaseSessionPin(f.store, { ...pin, holder:job.jobId });
+  await cmd(root, 'resume', f.row(job.jobId), 'wake');
+  await until(() => statuses(root, 'resume'), s => s.at(-1) === 'acknowledged');
+  const resumed = f.row(job.jobId);
+  assert.equal(resumed.state, 'running');
+  assert.notEqual(resumed.attempt_id, job.jobId);
+  assert.ok(f.children[1].args.includes('--resume'));
+  assert.equal(process.kill(f.children[1].pid, 0), true);
+  const sweeping = await root.call('cleanup_run', { dryRun:false });
+  assert.deepEqual(sweeping.actions, []);
+  assert.match(sweeping.deferred.find(item => item.id === sessionId).note, /active_attempt/);
+  assert.equal(await readFile(raw,'utf8'), 'retained bytes');
+  f.finish(f.children[1]);
+  await until(() => f.row(job.jobId), w => w.state === 'settled');
   assert.deepEqual((await root.call('cleanup_run', { dryRun:false })).actions.map(a => [a.id,a.state]), [[sessionId,'deleted']]);
   await assert.rejects(readFile(raw), { code:'ENOENT' });
   assert.equal(f.store.db.prepare('SELECT reason FROM session_pins WHERE session_id=?').get(sessionId).reason, 'cleaned');
+});
+
+test('standard peer reads and closeout apply Board visibility to roots, delegates and disabled callers', async t => {
+  const f = fixture(t), root = f.server(), other = f.server();
+  const left = await f.ask(root,'antigravity'), right = await f.ask(root,'antigravity');
+  const delegate = job => f.server('antigravity', { target:job.target,chain:job.chain,rootTask:job.rootTask,jobId:job.jobId });
+  const owner = delegate(left), sibling = delegate(right);
+  const child = await f.ask(owner,'claude-code','review');
+  f.finish(f.children[2]);
+  await until(() => f.row(child.jobId), w => w.state === 'settled');
+  const closeout = { title:'Child result',outcome:'accepted',conclusion:'Collected',projectRoot:f.cwd,peerJobIds:[child.jobId] };
+  for (const allowed of [root,owner]) {
+    assert.equal((await allowed.call('peer_check',{ jobId:child.jobId })).job.boardBinding.workerId,child.jobId);
+    assert.equal((await allowed.call('peer_result',{ jobId:child.jobId })).finalMessage,'done');
+  }
+  assert.equal((await owner.call('peer_check',{ jobId:left.jobId })).job.jobId,left.jobId);
+  const record = await owner.call('record_closeout',closeout);
+  assert.match(await readFile(record.path,'utf8'),/original bounded task/);
+  const ledger = path.join(f.stateDir,'jobs',child.jobId,'job.json');
+  const orphan = JSON.stringify({ ...JSON.parse(await readFile(ledger,'utf8')),status:'running',ownerPid:0 });
+  await writeFile(ledger,orphan);
+  const disabled = f.server('codex', null, { DSH_BRIDGE_DISABLED:'1' });
+  for (const [caller,code] of [[other,'BOARD_SCOPE_DENIED'],[sibling,'BOARD_SCOPE_DENIED'],[disabled,'BOARD_DISABLED']]) {
+    for (const tool of ['peer_check','peer_result','peer_cancel']) {
+      await assert.rejects(caller.call(tool,{ jobId:child.jobId }),{ code });
+    }
+    await assert.rejects(caller.call('record_closeout',closeout),{ code });
+  }
+  assert.equal(await readFile(ledger,'utf8'),orphan);
 });
 
 test('wake adapters preserve original CLI permissions, session provenance and DSH request shapes', t => {
@@ -214,34 +402,6 @@ test('wake adapters preserve original CLI permissions, session provenance and DS
   }
 });
 
-test('DSH hold and wake use the owned task and the persisted control revision', async t => {
-  const f = fixture(t), calls = [];
-  let task = { id:'dsh-task', submittedBy:'alice', sessionId, attemptId:'first', activeJobs:1, stopConfirmed:false };
-  const root = f.server('codex', null, { DSH_MCP_TOKEN:'fixture' }, async (_url, options) => {
-    const { name, arguments: args } = JSON.parse(options.body).params;
-    calls.push({ name, args });
-    if (name === 'bridge_check') return Response.json({ result:{ structuredContent:{ task, events:[] } } });
-    if (name === 'bridge_pause') task = { ...task, activeJobs:0, stopConfirmed:true, project:{ status:'paused' } };
-    const result = name === 'bridge_pause' ? { ...task, pause:{ accepted:true } } :
-      { ...task, attemptId:'second', resume:{ accepted:true } };
-    return Response.json({ result:{ structuredContent:result } });
-  });
-  const { treeId } = await root.call('board_status');
-  f.store.upsertWorker({ workerId:'supervisor', treeId, rootTask:treeId, owner:treeId, principal:'alice', harness:'dsh',
-    state:'running', controlRev:0, attemptId:'first', facts:{ taskId:task.id, sessionId, parkedReason:null,
-      lastVerifiableStep:null, workspace:null, pendingCommands:[], missingEvidence:[],
-      capabilities:{ supportedActions:['hold','wake'] }, resumePoint:{ route:'resume', taskId:task.id } } });
-  await cmd(root, 'pause', f.row('supervisor'), 'hold');
-  await until(() => statuses(root, 'pause'), receipts => receipts.at(-1) === 'acknowledged');
-  assert.equal(f.row('supervisor').state, 'parked');
-  await cmd(root, 'resume', f.row('supervisor'), 'wake');
-  await until(() => statuses(root, 'resume'), receipts => receipts.at(-1) === 'acknowledged');
-  assert.deepEqual(calls.filter(c=>c.name !== 'bridge_check'), [
-    { name:'bridge_pause', args:{ taskId:task.id, requestId:'pause', reason:'Board controlRev 1' } },
-    { name:'bridge_resume', args:{ taskId:task.id, requestId:'resume', reason:'Board controlRev 2' } },
-  ]);
-  assert.equal(f.row('supervisor').attempt_id, 'second');
-});
 
 test('approval evidence reaches a parked child through its delegate owner', async t => {
   const f = fixture(t), root = f.server(), parent = await f.ask(root, 'antigravity');

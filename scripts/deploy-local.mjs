@@ -284,7 +284,7 @@ export async function applyIdentity(layout, inspection, dryRun) {
   return tokens;
 }
 
-function hostFragment(layout, includeLegacy) {
+function hostFragment(layout, includeLegacy, boardStateDir) {
   const controllers = [
     { id: 'claude-code', tokenFile: slash(layout.tokenFiles.claude) },
     { id: 'codex', tokenFile: slash(layout.tokenFiles.codex) },
@@ -292,7 +292,7 @@ function hostFragment(layout, includeLegacy) {
     { id: 'operator', tokenFile: slash(layout.tokenFiles.operator), admin: true },
   ];
   if (includeLegacy) controllers.push({ id: 'legacy', tokenFile: slash(layout.legacyTokenFile), admin: true });
-  return { controllers, identityMigrationBackupDirectory: slash(layout.migrationBackupDirectory) };
+  return { controllers, boardStateDir, identityMigrationBackupDirectory: slash(layout.migrationBackupDirectory) };
 }
 
 async function readExistingPeerFiles(layout) {
@@ -703,8 +703,8 @@ export async function deploy(options = {}) {
       const defaults = { ...peerPlan.base, bridge: { url: config.bridgeUrl, credentialFile: slash(layout.tokenFiles[id]) } };
       await writePeerConfig(config, file, existing, defaults, dryRun, step);
     }
-    const overlap = hostFragment(layout, layout.legacyTokenFile !== null);
-    const final = hostFragment(layout, false);
+    const overlap = hostFragment(layout, layout.legacyTokenFile !== null, peerPlan.base.stateDir);
+    const final = hostFragment(layout, false, peerPlan.base.stateDir);
     if (!dryRun) {
       await mkdir(path.dirname(layout.hostFiles.overlap), { recursive: true });
       // Validate the generated fragments against the actual auth module before writing.

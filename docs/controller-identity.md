@@ -44,6 +44,7 @@ before normal operation resumes.
 ```json
 {
   "dataDirectory": "<DSH_HOME>/codex-bridge-v1",
+  "boardStateDir": "<shared peer stateDir>",
   "ownerId": "codex-bridge-v1",
   "controllers": [
     { "id": "claude-code", "tokenFile": "<private>/credentials/claude-code.token" },
@@ -54,7 +55,10 @@ before normal operation resumes.
 }
 ```
 
-Deployment tooling emits `controllers` and `identityMigrationBackupDirectory` as an
+Set `boardStateDir` to the absolute shared peer `stateDir` when it is separate from
+`dataDirectory`. The host reads workspace and session pins from that directory.
+
+Deployment tooling emits `controllers`, `boardStateDir` and `identityMigrationBackupDirectory` as an
 identity **fragment**: merge that fragment into the existing complete host config
 (keeping `dataDirectory`, `ownerId`, retention, wake and the other host fields). The
 overlap and final configurations used during the upgrade are each complete host configs,

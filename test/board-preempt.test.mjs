@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { BoardStore } from '../src/board/store.mjs';
-import { getCommandReceipt, submitCommand, tryClaimSessionCleanup } from '../src/board/commands.mjs';
+import { carrierSubmissionTicket, serveSubmissionBinding, submissionSocket } from '../src/board/dsh-binding.mjs';
+import { acquireSessionPin, getCommandReceipt, releaseSessionPin, submitCommand, tryClaimSessionCleanup } from '../src/board/commands.mjs';
 import { assertWorkspaceAvailable, dispatchPreempt } from '../src/board/preempt.mjs';
 import { consumeOwnerCommands, settleBoundary } from '../src/board/wake.mjs';
 import { normalizePeerConfig } from '../src/peer/config.mjs';
@@ -15,6 +16,7 @@ import { createPeerServer } from '../src/peer/server.mjs';
 import { BridgeService } from '../src/service.mjs';
 import { TaskStore } from '../src/store.mjs';
 import { createDispatcher } from '../src/mcp.mjs';
+import { mountBridge } from '../src/bootstrap.mjs';
 import { makeTestDir } from './helpers/test-root.mjs';
 
 const statuses = view => view.receipts.map(r => r.status);
@@ -52,7 +54,7 @@ async function completed(srv, terminal) {
   assert.fail('Missing '+terminal+' in '+JSON.stringify(await rpc(srv)));
 }
 
-test('owner process exits after dispatch; observer receipts owner_offline and retains pin', async t => {
+test('owner process exits after dispatch; writable reconciliation records owner_offline and retains the pin', async t => {
   const f = await fixture(t,{remote:true});
   await f.srv.call('board_command',args);
   // A separate owner process exits inside its adapter, before it can write an ACK.
@@ -65,6 +67,7 @@ test('owner process exits after dispatch; observer receipts owner_offline and re
     await dispatchPreempt(db,request,{stop:async()=>process.exit(0)});
   `;
   execFileSync(process.execPath,['--input-type=module','-e',child,f.stateDir],{ stdio:'pipe' });
+  await f.srv.call('board_command',args);
   assert.deepEqual(statuses(await rpc(f.srv)),['received','owner_claimed','dispatched','owner_offline']);
   assert.equal(f.row().preempt.stopConfirmed,false);
   assert.equal(tryClaimSessionCleanup(f.board,{harness:'dsh',sessionId:'session'}).claimed,false);
@@ -147,6 +150,13 @@ test('staged, unstaged, binary and untracked changes survive preempt and verifie
   for (const layer of ['staged','unstaged'])
     assert.match(readFileSync(path.join(manifest.backup,layer+'.patch'),'utf8'),/GIT binary patch/);
   assert.throws(()=>assertWorkspaceAvailable(f.board,f.cwd,'integration'),{ code:'WORKSPACE_PINNED' });
+  await assert.rejects(f.srv.call('board_handoff',{commandId:'brake',artifactRef:f.root}),{code:'ARTIFACT_MISMATCH'});
+  const handoff = { commandId:'brake', artifactRef:manifest.backup };
+  const accepted = await f.srv.call('board_handoff',handoff);
+  assert.deepEqual(await f.srv.call('board_handoff',handoff),accepted);
+  assert.equal(accepted.attemptId,'a1');
+  assertWorkspaceAvailable(f.board,f.cwd,'integration');
+  assert.equal(f.board.db.prepare("SELECT count(*) AS n FROM session_pins WHERE reason='dirty_workspace' AND holder='worker'").get().n,0);
 });
 
 test('direct child kill ACK leaves restart, integration and cleanup blocked', async t => {
@@ -167,8 +177,80 @@ test('direct child kill ACK leaves restart, integration and cleanup blocked', as
     await assert.rejects(other.call('peer_ask',{target:'claude-code',mode:'review',cwd:f.cwd,prompt:'restart',waitMs:0}),{code:'WORKSPACE_PINNED'});
   } finally { await other.close(); }
   assert.equal(launches,0);
-  for (const op of ['integration','cleanup']) assert.throws(()=>assertWorkspaceAvailable(f.board,f.cwd,op),{code:'WORKSPACE_PINNED'});
   assert.deepEqual(tryClaimSessionCleanup(f.board,{harness:'claude-code',sessionId:'session'}),{claimed:false,reasons:['dirty_workspace']});
+});
+
+test('DSH workspace tools honor the shared peer Board before review invalidation, Git changes or cleanup', async t => {
+  const f = await fixture(t, { harness:'claude-code', remote:true });
+  const tokenFile = path.join(f.root,'alice.token');
+  writeFileSync(tokenFile,'fixture'.padEnd(64,'x'));
+  const host = await mountBridge({ get:() => undefined,webServer:{ register:() => () => {} } },
+    { dataDirectory:path.join(f.cwd,'dsh'),boardStateDir:f.stateDir,ownerId:'test-workspace-guard',controllers:[{ id:'alice',tokenFile }] });
+  const { store, workspaces, adapter } = host.service;
+  let cleanups = 0, onCleanup;
+  adapter.cleanup = async () => { cleanups++; onCleanup?.(); return { cleaned:true }; };
+  try {
+    const repository = path.join(f.root,'repository');
+    mkdirSync(repository);
+    git(repository,'init','-q','-b','main');
+    const tree = git(repository,'write-tree').toString().trim();
+    const head = git(repository,'-c','user.name=Fixture','-c','user.email=test@example.invalid',
+      'commit-tree',tree,'-m','base').toString().trim();
+    git(repository,'update-ref','refs/heads/main',head);
+    const { task } = store.submit({ idempotencyKey:'workspace',revision:1,dependencies:[],cwd:repository },
+      { submittedBy:'alice',via:null });
+    const workspace = await workspaces.create({ taskId:task.id, repository, baseRef:'HEAD' });
+    const review = await workspaces.review(workspace,{ head,contractVersion:'1',passed:true,checks:[] });
+    store.update(task.id,{ workspace,review,status:'completed',activeJobs:0,stopConfirmed:true,endedAt:1,
+      resultCollected:true,artifactState:'preserved',sessionId:'dsh-session' });
+    const dispatch = createDispatcher(host.service);
+    const call = (tool, args) => dispatch(tool, { taskId:task.id,...args }, { principal:{ id:'alice',admin:false },controllerIds:['alice'],via:null });
+    const refresh = () => call('bridge_workspace_refresh',{ targetRepository:repository,expectedTargetHead:head });
+    const integrate = () => call('bridge_workspace_integrate',{ targetRepository:repository,contractVersion:'1' });
+    const cleanup = () => call('bridge_cleanup',{ dryRun:false });
+    const pinned = { code:'WORKSPACE_PINNED' };
+    const snapshot = () => [git(repository,'show-ref').toString(),git(repository,'worktree','list','--porcelain').toString(),
+      git(workspace.path,'rev-parse','HEAD').toString(),store.get(task.id).review];
+    const original = snapshot();
+    // The running peer holds an ancestor of the source, even before preemption.
+    await assert.rejects(refresh(),pinned);
+    await assert.rejects(integrate(),pinned);
+    await assert.rejects(cleanup(),pinned);
+    await f.srv.call('board_command',args);
+    consumeOwnerCommands(f.board,f.owner);
+    await assert.rejects(cleanup(),pinned);
+    // Leave only stopConfirmed=false as the source guard.
+    f.board.db.prepare("DELETE FROM session_pins WHERE holder='worker'").run();
+    await assert.rejects(refresh(),pinned);
+    await assert.rejects(integrate(),pinned);
+    await assert.rejects(cleanup(),pinned);
+    assert.deepEqual(snapshot(),original);
+    f.board.db.prepare("UPDATE workers SET state='settled',facts=json_set(facts,'$.preempt.stopConfirmed',1) WHERE worker_id='worker'").run();
+
+    // An independent pin below the target must also block integration.
+    const targetChild = path.join(repository,'child');
+    mkdirSync(targetChild);
+    const pin = { harness:'codex',sessionId:'workspace:' + targetChild,holder:'target-peer',reason:'dirty_workspace' };
+    acquireSessionPin(f.board,pin);
+    await assert.rejects(integrate(),pinned);
+    releaseSessionPin(f.board,pin);
+    const rawPin = { harness:'dsh',sessionId:'dsh-session',holder:'parked-worker',reason:'parked' };
+    acquireSessionPin(f.board,rawPin);
+    await assert.rejects(cleanup(),pinned);
+    assert.equal(cleanups,0);
+    assert.deepEqual(snapshot(),original);
+    releaseSessionPin(f.board,rawPin);
+    onCleanup = () => acquireSessionPin(f.board,rawPin);
+    await assert.rejects(cleanup(),pinned);
+    assert.equal(cleanups,1);
+    assert.deepEqual(snapshot(),original);
+    onCleanup = undefined;
+    releaseSessionPin(f.board,rawPin);
+    assert.equal((await cleanup()).cleaned,true);
+    assert.equal(cleanups,2);
+    assert.equal(existsSync(workspace.path),false);
+    assert.equal(git(repository,'worktree','list','--porcelain').toString().includes(workspace.branch),false);
+  } finally { await host.close(); }
 });
 
 test('desktop queue, agentapi and unmanaged delegates report unsupported without process cancellation', async t => {
@@ -178,7 +260,9 @@ test('desktop queue, agentapi and unmanaged delegates report unsupported without
     assert.equal(caps.preempt,'unsupported');
     await f.srv.call('board_command',args);
     assert.equal((await completed(f.srv,'unsupported')).receipts.at(-1).code,'ACTION_UNSUPPORTED');
-    assert.equal(f.row().preempt.stopConfirmed,false);
+    assert.equal(f.row().preempt,undefined);
+    assertWorkspaceAvailable(f.board,f.cwd,'restart');
+    assert.equal(f.board.db.prepare("SELECT count(*) AS n FROM session_pins WHERE holder='worker'").get().n,0);
   }
 });
 
@@ -200,6 +284,24 @@ test('DSH compares expectedAttemptId before any cancellation intent or event; le
   assert.equal(store.get(second.id).cancellationRequested.reason,'current');
 });
 
+test('a writable v2 upgrade releases only the historical unsupported preempt holder', async t => {
+  const f = await fixture(t,{harness:'codex',facts:{adapter:'queue'}});
+  await f.srv.call('board_command',args);
+  await completed(f.srv,'unsupported');
+  // Restore the original v2 representation of this recorded desktop request.
+  f.board.db.exec('ALTER TABLE session_pins DROP COLUMN claim');
+  f.board.db.prepare("UPDATE workers SET state='unknown',facts=json_set(facts,'$.preempt',json(?)) WHERE worker_id='worker'")
+    .run(JSON.stringify({commandId:'brake',attemptId:'a1',directory:f.cwd,stopConfirmed:false,status:'unsupported'}));
+  for (const holder of ['worker','independent']) acquireSessionPin(f.board,{harness:'codex',sessionId:'session',holder,reason:'dirty_workspace'});
+  const reader = new BoardStore({stateDir:f.stateDir,readOnly:true});
+  reader.close();
+  assert.equal(f.row().preempt.status,'unsupported');
+  const writer = new BoardStore({stateDir:f.stateDir});
+  writer.close();
+  assert.equal(f.row().preempt,undefined);
+  assert.deepEqual(f.board.db.prepare('SELECT holder FROM session_pins').all().map(r=>r.holder),['independent']);
+});
+
 test('Board refuses unfenced DSH transport and never retries as an unguarded cancel', async t => {
   let calls = 0;
   const dispatch = createDispatcher({store:{get:()=>({id:'task',submittedBy:'alice'})},cancel:(_id,_reason,opts)=>opts?.expectedAttemptId ? Promise.resolve({cancel:{accepted:true},id:'task',attemptId:opts.expectedAttemptId,submittedBy:'alice',stopConfirmed:true,activeJobs:0,activeChildren:0,dispatchPending:false,status:'cancelled'}) : assert.fail('unguarded cancel')});
@@ -213,6 +315,8 @@ test('Board refuses unfenced DSH transport and never retries as an unguarded can
   await f.srv.call('board_command',args);
   await completed(f.srv,'unsupported');
   assert.equal(calls,1);
+  assert.equal(f.row().preempt,undefined);
+  assertWorkspaceAvailable(f.board,f.cwd,'restart');
 });
 
 test('attempt-bound DSH host receipts require a contained scope and zero live children', async t => {
@@ -241,4 +345,83 @@ test('attempt-bound DSH host receipts require a contained scope and zero live ch
     assert.equal(f.row().preempt.stopConfirmed,confirmed);
     assert.equal(calls,1);
   }
+});
+
+test('real bridge_submit retains pins through a delayed stop and releases only the accepted artifact', async t => {
+  const root = makeTestDir('board-handoff');
+  const cwd = path.join(root,'work'), stateDir = path.join(root,'board');
+  mkdirSync(cwd);
+  git(cwd,'init','-q');
+  const tree = git(cwd,'write-tree').toString().trim();
+  const head = git(cwd,'-c','user.name=Fixture','-c','user.email=test@example.invalid','commit-tree',tree,'-m','base').toString().trim();
+  git(cwd,'update-ref','HEAD',head);
+  writeFileSync(path.join(cwd,'artifact.txt'),'preserve this');
+  const store = new TaskStore({directory:path.join(root,'tasks'),ownerId:'test-host'});
+  let callbacks, cancels = 0;
+  const adapter = { models:async()=>[{provider:'deepseek-official',models:[{id:'deepseek-flash'}]}], capabilities:async()=>({}),
+    start:async(task,cb) => {
+      callbacks = cb;
+      return { sessionId:'test-session',requestId:'req',effectiveModel:task.effectiveModel,effectivePolicy:{
+        enforced:true,requested:{allowShell:false,allowDelegation:false},enforcement:{
+          backgroundJobs:'denied (no backgroundJobs grant)',childSessions:'denied (no childSessions grant)'} } };
+    },
+    followup: (task,cb) => adapter.start(task,cb),
+    cancel:async()=>{ cancels++; return { accepted:true,stopConfirmed:false,remaining:['draining'] }; } };
+  const service = new BridgeService({store,adapter,boardStateDir:stateDir});
+  const dispatch = createDispatcher(service);
+  const context = {principal:{id:'alice',admin:false},controllerIds:['alice'],via:null};
+  const config = normalizePeerConfig({schemaVersion:1,stateDir,peers:{'claude-code':{executable:process.execPath}}});
+  const env = {AGENT_BRIDGE_SELF:'codex',DSH_MCP_TOKEN:'fixture'};
+  const peer = createPeerServer({config:{...config,bridge:{url:'http://localhost:3080/mcp'}},env,
+    bridgeClient:{controllerIdentity:async()=>({self:'alice'})},resolveLineage:async()=>applyLineage(env,null),
+    taskStore:store,startSweepTimer:false,fetchImpl:async(_url,options) => {
+      const {name,arguments:args} = JSON.parse(options.body).params;
+      return Response.json({result:{structuredContent:await dispatch(name,args,context)}});
+    }});
+  const socket = submissionSocket(randomUUID());
+  const closeBinding = await serveSubmissionBinding(socket,stateDir,()=>peer.dshSubmissionBinding());
+  t.after(async()=>{ await closeBinding(); await peer.close(); service.close(); store.close(); rmSync(root,{recursive:true,force:true}); });
+  const task = await dispatch('bridge_submit',{packet:{
+    schemaVersion:1,idempotencyKey:'late-stop',revision:1,projectId:'handoff',title:'handoff fixture',objective:'bounded read',
+    cwd,role:'investigate',acceptance:['artifact preserved'],scope:{readRoots:[cwd],writeRoots:[],allowedTools:['read_file'],
+      allowShell:false,allowNetwork:false,allowDelegation:false},materials:[],contractVersion:'1',
+  }},{...context,boardTicket:await carrierSubmissionTicket(socket)});
+  let worker;
+  for (let i=0;i<500;i++) {
+    worker = (await peer.call('board_status')).workers.find(w=>w.facts.taskId === task.id);
+    if (worker?.state === 'running' && worker.facts.sessionId) break;
+    await delay(10);
+  }
+  assert.equal(worker?.state,'running');
+  await peer.call('board_command',{commandId:'brake',targetWorkerId:worker.workerId,expectedControlRev:worker.controlRev,
+    expectedAttemptId:worker.attemptId,action:'preempt',payload:{}});
+  await completed(peer,'unknown');
+  const board = new BoardStore({stateDir,readOnly:true});
+  try {
+    const handoff = {commandId:'brake',artifactRef:cwd};
+    await assert.rejects(peer.call('board_handoff',handoff),{code:'STOP_UNCONFIRMED'});
+    assert.throws(()=>assertWorkspaceAvailable(board,cwd,'restart'),{code:'WORKSPACE_PINNED'});
+    callbacks.onResult({status:'cancelled',text:'stopped',stopConfirmed:true,activeJobs:0,activeChildren:0});
+    await assert.rejects(peer.call('board_handoff',{...handoff,artifactRef:root}),{code:'ARTIFACT_MISMATCH'});
+    assert.throws(()=>assertWorkspaceAvailable(board,cwd,'restart'),{code:'WORKSPACE_PINNED'});
+    handoff.artifactRef = (await rpc(peer)).receipts.at(-1).evidenceRef;
+    const result = await peer.call('board_handoff',handoff);
+    assert.deepEqual(await peer.call('board_handoff',handoff),result);
+    assertWorkspaceAvailable(board,cwd,'restart');
+    assert.equal(board.db.prepare("SELECT count(*) AS n FROM session_pins WHERE holder=? AND reason='dirty_workspace'").get(worker.workerId).n,0);
+    assert.equal(readFileSync(path.join(cwd,'artifact.txt'),'utf8'),'preserve this');
+    assert.equal(cancels,1);
+    const next = await dispatch('bridge_followup',{taskId:task.id,revision:1,afterAttemptId:worker.attemptId,
+      followupId:'after-handoff',text:'inspect the preserved artifact' },context);
+    let resumed;
+    for (let i=0;i<500;i++) {
+      resumed = (await peer.call('board_status')).workers.find(w=>w.workerId === worker.workerId);
+      if (resumed?.state === 'running' && resumed.attemptId === next.attemptId) break;
+      await delay(10);
+    }
+    assert.equal(resumed.attemptId,next.attemptId);
+    assert.equal(resumed.state,'running');
+    assert.deepEqual(await peer.call('board_handoff',handoff),result);
+    callbacks.onResult({status:'completed',text:'inspected',stopConfirmed:true,activeJobs:0,activeChildren:0});
+  } finally { board.close(); }
 });

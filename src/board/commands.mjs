@@ -4,6 +4,7 @@ const allowedStates = new Map([
 ]);
 const text = value => typeof value === 'string' && value.length > 0;
 const pinReasons = ['parked', 'dirty_workspace'];
+export const COMMAND_CLAIM_LIMIT = 20;
 
 function reject(code, status, message) {
   throw Object.assign(new Error(message), { code, status });
@@ -100,12 +101,13 @@ export function getCommandReceipt(store, { commandId, issuer, principal, treeId 
   return receiptView(store.db, command);
 }
 
-export function claimCommandsForOwner(store, { owner, rootTask = null, limit = 20 }) {
+export function claimCommandsForOwner(store, { owner, rootTask = null, limit = COMMAND_CLAIM_LIMIT }) {
   if (!text(owner) || (rootTask !== null && !text(rootTask)) || !Number.isSafeInteger(limit) || limit < 1) {
     reject('BOARD_ARGS_INVALID', 400, 'Expected owner, optional root task and positive limit');
   }
   return store.writeTransaction((db, at) => {
     const filter = rootTask === null ? '' : ' AND c.root_task=?';
+    limit = Math.min(limit, COMMAND_CLAIM_LIMIT);
     const params = rootTask === null ? [owner, limit] : [owner, rootTask, limit];
     const commands = db.prepare(commandSelect + ' WHERE c.owner=? AND c.consumed=0' + filter +
       ' ORDER BY c.rowid LIMIT ?').all(...params);
@@ -138,6 +140,41 @@ export function markOwnerOffline(store, { commandId, expectedOwner }) {
   });
 }
 
+// Recover only outstanding commands of the recorded owner. A consumed command may
+// already have reached the host; recording that uncertainty must never enqueue it again.
+export function recoverOwnerCommands(store, { principal, treeId, parentWorkerId, currentOwner, exitedOwner, ownerIsGone }) {
+  const scope = exitedOwner ? 'w.owner=?' : `w.principal=? AND w.owner<>?${treeId ? ' AND w.tree_id=?' : ''}
+    ${parentWorkerId ? ' AND w.parent_worker_id=?' : ''}`;
+  const params = exitedOwner ? [exitedOwner] : [principal, currentOwner, ...(treeId ? [treeId] : []), ...(parentWorkerId ? [parentWorkerId] : [])];
+  const pending = store.db.prepare(`SELECT c.command_id AS id, w.owner, w.worker_id AS workerId,
+    json_extract(w.facts,'$.ownerExited') AS ownerExited, json_extract(w.facts,'$.ownerHost') AS host,
+    json_extract(w.facts,'$.ownerPid') AS pid, json_extract(w.facts,'$.ownerStartedAt') AS startedAt,
+    CASE WHEN json_extract(w.facts,'$.preempt.commandId')=c.command_id THEN json_extract(w.facts,'$.preempt') END AS preempt,
+    c.expected_attempt_id AS attemptId FROM workers w JOIN json_each(w.facts,'$.pendingCommands') p
+    JOIN commands c ON c.command_id=p.value AND c.owner=w.owner AND c.target=w.worker_id WHERE ${scope}`).all(...params);
+  for (const row of pending) {
+    const stop = row.preempt && JSON.parse(row.preempt);
+    if (!exitedOwner && !row.ownerExited) {
+      const gone = ownerIsGone(stop?.ownerHost ?? row.host, stop?.ownerPid ?? row.pid, stop?.ownerStartedAt ?? row.startedAt);
+      if (!gone) continue;
+    }
+    store.writeTransaction((db, at) => {
+      const command = db.prepare(commandSelect + ' WHERE c.command_id=? AND c.owner=? AND w.owner=c.owner').get(row.id, row.owner);
+      if (!command) return;
+      const { status } = db.prepare('SELECT status FROM command_receipts WHERE command_id=? ORDER BY n DESC LIMIT 1').get(row.id);
+      if (!['received','owner_claimed','queued_for_boundary','dispatched'].includes(status) &&
+          !(command.action === 'preempt' && ['acknowledged','stop_confirmed'].includes(status))) return;
+      db.prepare('UPDATE commands SET consumed=1 WHERE command_id=?').run(row.id);
+      const terminal = status === 'received' || command.action === 'preempt' ? 'owner_offline' : 'unknown';
+      if (stop) db.prepare(`UPDATE workers SET facts=json_set(facts,'$.preempt.status',?)
+        WHERE worker_id=? AND attempt_id=? AND json_extract(facts,'$.preempt.commandId')=?`).run(terminal, row.workerId, row.attemptId, row.id);
+      db.prepare(`UPDATE workers SET state='unknown', as_of=? WHERE worker_id=? AND attempt_id=? AND owner=?
+        AND state<>'settled'`).run(at, row.workerId, row.attemptId, row.owner);
+      recordReceipt(db, command, at, terminal, 'OWNER_OFFLINE', row.owner, true);
+    });
+  }
+}
+
 function checkHolder(holder, reason) {
   if (!text(holder) || !pinReasons.includes(reason)) reject('BOARD_ARGS_INVALID', 400, 'Invalid retention holder or reason');
 }
@@ -164,22 +201,40 @@ export function isSessionPinned(store, { harness, sessionId }) {
     .get(harness, sessionId));
 }
 
-export function tryClaimSessionCleanup(store, { harness, sessionId }) {
+// A wake publishes the new worker state in the transaction that releases its
+// parked pin. The resumed raw session remains referenced until a confirmed stop.
+export function sessionCleanupReasons(db, { harness, sessionId }) {
+  return db.prepare(`SELECT reason FROM session_pins WHERE harness=? AND session_id=?
+    UNION SELECT 'active_attempt' FROM workers WHERE harness=? AND harness<>'dsh'
+      AND state IN ('wake_pending','running','parking','unknown')
+      AND json_extract(facts,'$.resumePoint.pinId')=?
+    ORDER BY reason`).all(harness, sessionId, harness, sessionId).map(row => row.reason);
+}
+
+export function tryClaimSessionCleanup(store, { harness, sessionId, claim = null }) {
   return store.writeTransaction((db, at) => {
-    const reasons = db.prepare('SELECT DISTINCT reason FROM session_pins WHERE harness=? AND session_id=? ORDER BY reason')
-      .all(harness, sessionId).map(row => row.reason);
+    const reasons = sessionCleanupReasons(db, { harness, sessionId });
     if (reasons.length) return { claimed: false, reasons };
-    db.prepare("INSERT INTO session_pins (harness,session_id,holder,reason,at) VALUES (?,?,'','cleanup_claim',?)")
-      .run(harness, sessionId, at);
+    db.prepare("INSERT INTO session_pins (harness,session_id,holder,reason,at,claim) VALUES (?,?,'','cleanup_claim',?,?)")
+      .run(harness, sessionId, at, claim && JSON.stringify(claim));
     return { claimed: true, reasons };
   });
 }
 
-export function finishSessionCleanup(store, { harness, sessionId, cleaned }) {
+const matchingClaim = " WHERE harness=? AND session_id=? AND holder='' AND reason='cleanup_claim' AND claim IS ?";
+
+export function advanceSessionCleanup(store, { harness, sessionId, claim, next }) {
+  return store.db.prepare('UPDATE session_pins SET claim=?' + matchingClaim)
+    .run(JSON.stringify(next), harness, sessionId, JSON.stringify(claim)).changes === 1;
+}
+
+export function finishSessionCleanup(store, { harness, sessionId, cleaned, claim = null }) {
   if (typeof cleaned !== 'boolean') reject('BOARD_ARGS_INVALID', 400, 'Expected boolean cleanup result');
   return store.writeTransaction((db, at) => {
-    const claim = " WHERE harness=? AND session_id=? AND holder='' AND reason='cleanup_claim'";
-    if (cleaned) db.prepare("UPDATE session_pins SET reason='cleaned', at=?" + claim).run(at, harness, sessionId);
-    else db.prepare('DELETE FROM session_pins' + claim).run(harness, sessionId);
+    const args = [harness, sessionId, claim && JSON.stringify(claim)];
+    const result = cleaned
+      ? db.prepare("UPDATE session_pins SET reason='cleaned', at=?, claim=NULL" + matchingClaim).run(at, ...args)
+      : db.prepare('DELETE FROM session_pins' + matchingClaim).run(...args);
+    return result.changes === 1;
   });
 }

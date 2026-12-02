@@ -457,7 +457,10 @@ async function saveOwnershipState(mgr, state) {
 
 function initManager(options) {
   const opts = options === undefined ? {} : assertPlainObject(options, CODES.INVALID_OPTIONS, 'options');
-  assertKnownKeys(opts, ['root', 'git'], CODES.INVALID_OPTIONS, 'options');
+  assertKnownKeys(opts, ['root', 'git', 'beforeMutation'], CODES.INVALID_OPTIONS, 'options');
+  if (opts.beforeMutation !== undefined && typeof opts.beforeMutation !== 'function') {
+    die(CODES.INVALID_OPTIONS, 'beforeMutation must be a function');
+  }
   if (opts.root === undefined) die(CODES.INVALID_ROOT, 'root is required');
   assertAbsolutePath(opts.root, CODES.INVALID_ROOT, 'root');
   const root = path.resolve(opts.root);
@@ -469,6 +472,7 @@ function initManager(options) {
     root,
     git,
     stateDir: path.join(root, STATE_DIR_NAME),
+    beforeMutation: opts.beforeMutation,
     stateFile: path.join(root, STATE_DIR_NAME, 'ownership.json'),
     tmpDir: path.join(root, STATE_DIR_NAME, 'tmp'),
     prepared: false,
@@ -1311,6 +1315,7 @@ WorkspaceManager.prototype.integrate = async function integrate(workspace, input
     }
 
     // --- fast-forward-only merge of the exact reviewed commit ---
+    mgr.beforeMutation?.(owned.record.taskId, 'integrate', target.top);
     const merge = await gitRaw(mgr, ['merge', '--ff-only', '--no-edit', review.head], {
       cwd: target.top,
       guardPaths: [target.top, target.common, owned.path]
@@ -1495,6 +1500,7 @@ WorkspaceManager.prototype.refresh = async function refresh(workspace, input) {
     let rebased = false;
     if (!alreadyBased) {
       await assertRebaseIdentityAvailable(mgr, owned.path, [owned.path, owned.record.gitCommonDir, target.top]);
+      mgr.beforeMutation?.(owned.record.taskId, 'refresh');
       const rebase = await gitRaw(mgr, ['rebase', expectedTargetHead], {
         cwd: owned.path,
         guardPaths: [owned.path, owned.record.gitCommonDir, target.top]
@@ -1647,6 +1653,7 @@ WorkspaceManager.prototype.remove = async function remove(workspace, input) {
 
     // Plain, unforced native removal only: any git failure is reported and the workspace
     // is left untouched. No forced fallback, no recursive filesystem deletion.
+    mgr.beforeMutation?.(owned.record.taskId, 'cleanup');
     const removed = await gitRaw(mgr, ['worktree', 'remove', owned.path], {
       cwd: owned.record.repository,
       guardPaths: [owned.record.repository, owned.record.gitCommonDir, owned.path]

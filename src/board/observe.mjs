@@ -149,16 +149,23 @@ export class BoardObservationIndex {
 
 /** The synchronous SQLite writer has its own event loop, separate from CLI pipes. */
 export function createBoardWriter(stateDir) {
+  return createProjectionWriter(new URL(import.meta.url), { boardWriter: true, stateDir });
+}
+
+export function createProjectionWriter(url, data) {
   const pending = new Map();
-  const writer = new Worker(new URL(import.meta.url), { workerData: { boardWriter: true, stateDir } });
+  const writer = new Worker(url, { workerData: data });
   let seq = 0;
   let failure = null;
-  writer.on('message', ({ id, code }) => {
+  let closing;
+  let drained = false;
+  writer.on('message', ({ id, code, errcode, closed }) => {
+    if (closed) { drained = true; return; }
     const request = pending.get(id);
-    if (code) request.reject(Object.assign(new Error('Board projection failed'), { code }));
+    if (code) request.reject(Object.assign(new Error('Board projection failed'), { code, errcode }));
     else request.resolve();
     pending.delete(id);
-    if (!pending.size) writer.unref();
+    if (!pending.size && !closing) writer.unref();
   });
   const failed = error => {
     failure = error;
@@ -166,11 +173,14 @@ export function createBoardWriter(stateDir) {
     pending.clear();
   };
   writer.on('error', failed);
-  writer.on('exit', () => failed(new Error('Board writer stopped')));
+  writer.on('exit', code => {
+    if (!drained || pending.size || code) failed(failure ?? new Error('Board writer exited before draining'));
+  });
   writer.unref();
   return {
     project(record) {
       if (failure) return Promise.reject(failure);
+      if (closing) return Promise.reject(new Error('Board writer is closing'));
       const id = ++seq;
       writer.ref();
       return new Promise((resolve, reject) => {
@@ -178,15 +188,33 @@ export function createBoardWriter(stateDir) {
         writer.postMessage({ id, record });
       });
     },
-    async close() { await writer.terminate(); },
+    close() {
+      if (closing) return closing;
+      if (failure) return Promise.reject(failure);
+      // MessagePort FIFO orders this after every previously accepted projection.
+      writer.ref();
+      closing = new Promise((resolve, reject) => {
+        writer.once('exit', () => failure ? reject(failure) : resolve());
+        writer.postMessage({ close: true });
+      });
+      return closing;
+    },
   };
 }
 
 if (!isMainThread && workerData?.boardWriter === true) {
-  const store = new BoardStore({ stateDir: workerData.stateDir });
-  const index = new BoardObservationIndex(workerData.stateDir);
-  parentPort.on('message', ({ id, record }) => {
+  let store, index;
+  parentPort.on('message', ({ id, record, close }) => {
+    if (close) {
+      index?.close();
+      store?.close();
+      parentPort.postMessage({ closed: true });
+      parentPort.close();
+      return;
+    }
     try {
+      store ??= new BoardStore({ stateDir: workerData.stateDir });
+      index ??= new BoardObservationIndex(workerData.stateDir);
       const state = record.status === 'lost' ? 'unknown' : record.endedAt == null ? 'running' : 'settled';
       const workspace = record.workspace;
       const worker = { ...record.boardBinding, workerId: record.jobId, owner: record.root,
@@ -210,6 +238,6 @@ if (!isMainThread && workerData?.boardWriter === true) {
       store.appendEvent({ ...worker, kind: 'worker',
         sourceKey: [record.status, record.stdoutBytes, record.stderrBytes].join('/') });
       parentPort.postMessage({ id });
-    } catch (error) { parentPort.postMessage({ id, code: error.code ?? 'BOARD_UNAVAILABLE' }); }
+    } catch (error) { parentPort.postMessage({ id, code: error.code ?? 'BOARD_UNAVAILABLE', errcode: error.errcode }); }
   });
 }

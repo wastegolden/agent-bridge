@@ -412,15 +412,15 @@ function safeJson(line) {
 }
 
 /** Parse `codex exec --json` JSONL. Unknown event types are counted, never guessed. */
-export function parseCodexOutput(stdoutText, lastMessageText = null) {
+export function createCodexOutputParser() {
   const result = { sessionId: null, finalMessage: null, usage: null, errors: [], eventCounts: {}, unparsedLines: 0 };
-  for (const raw of String(stdoutText ?? '').split(/\r?\n/)) {
+  function acceptLine(raw) {
     const line = raw.trim();
-    if (!line) continue;
+    if (!line) return;
     const event = safeJson(line);
     if (!event || typeof event !== 'object' || typeof event.type !== 'string') {
       result.unparsedLines += 1;
-      continue;
+      return;
     }
     result.eventCounts[event.type] = (result.eventCounts[event.type] ?? 0) + 1;
     if (event.type === 'thread.started' && typeof event.thread_id === 'string') result.sessionId = event.thread_id;
@@ -431,9 +431,18 @@ export function parseCodexOutput(stdoutText, lastMessageText = null) {
       result.errors.push(String(message).slice(0, 2000));
     }
   }
-  if (typeof lastMessageText === 'string' && lastMessageText.trim() !== '') result.finalMessage = lastMessageText;
-  result.ok = result.errors.length === 0 && result.finalMessage !== null;
-  return result;
+  function finish(lastMessageText) {
+    if (typeof lastMessageText === 'string' && lastMessageText.trim() !== '') result.finalMessage = lastMessageText;
+    result.ok = result.errors.length === 0 && result.finalMessage !== null;
+    return result;
+  }
+  return { acceptLine, finish };
+}
+
+export function parseCodexOutput(stdoutText, lastMessageText = null) {
+  const parser = createCodexOutputParser();
+  for (const line of String(stdoutText ?? '').split(/\r?\n/)) parser.acceptLine(line);
+  return parser.finish(lastMessageText);
 }
 
 /** Parse `claude -p --output-format json` (one result object). */

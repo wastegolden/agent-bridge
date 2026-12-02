@@ -919,3 +919,9 @@ export function buildExecutionPrompt(packet, understanding) {
     renderFactsSection(),
   ].join('\n\n');
 }
+
+/** A Board delivery carries controller instructions inside the existing task scope. */
+export function renderBoardDelivery(delivery) {
+  return 'Board instructions for this turn (subject to the original scope and budget):\n' +
+    JSON.stringify({ deliveryId: delivery.deliveryId, controlRev: delivery.controlRev, queued: delivery.queued });
+}

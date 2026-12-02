@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { lacksProcessTableAccess } from './helpers/windows-process-table.mjs';
 import { mkdtemp, mkdir, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -352,20 +353,6 @@ const fakeSpawn = (command, args, options) => {
   return child;
 };
 
-// Test the host permission independently of the lineage implementation. Restricted Windows
-// jobs can own and terminate their children even when CIM process enumeration is denied.
-let restrictedWindows;
-function lacksProcessTableAccess() {
-  if (process.platform !== 'win32') return false;
-  if (restrictedWindows === undefined) {
-    const probe = spawnSync(path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-      ['-NoProfile', '-NonInteractive', '-Command',
-        "try { Get-CimInstance Win32_Process -Filter 'ProcessId=4' -ErrorAction Stop | Out-Null } catch { if ($_.Exception.HResult -eq -2147217405 -or $_.CategoryInfo.Category -eq 'PermissionDenied') { exit 77 }; exit 1 }"],
-      { windowsHide: true, timeout: 10000 });
-    restrictedWindows = probe.status === 77;
-  }
-  return restrictedWindows;
-}
 
 async function stopFixture(pid) {
   const native = await defaultKillTree(pid);
@@ -417,7 +404,7 @@ test('mcp handshake, catalog and strict JSON-RPC envelopes', async () => {
     const init = await server.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
     assert.equal(init.result.serverInfo.name, 'agent-peer');
     const list = await server.handle({ jsonrpc: '2.0', id: 'two', method: 'tools/list' });
-    assert.deepEqual(list.result.tools.map((t) => t.name), ['peer_capabilities', 'peer_ask', 'peer_check', 'peer_result', 'peer_cancel', 'peer_list', 'board_status', 'board_events', 'board_capabilities', 'board_command', 'board_receipt', 'record_closeout', 'record_list', 'cleanup_run']);
+    assert.deepEqual(list.result.tools.map((t) => t.name), ['peer_capabilities', 'peer_ask', 'peer_check', 'peer_result', 'peer_cancel', 'peer_list', 'board_status', 'board_events', 'board_capabilities', 'board_command', 'board_receipt', 'board_handoff', 'record_closeout', 'record_list', 'cleanup_run']);
     assert.equal(list.id, 'two');
     assert.equal(await server.handle({ jsonrpc: '2.0', method: 'notifications/initialized' }), null);
     assert.equal((await server.handle({ jsonrpc: '2.0', id: null, method: 'ping' })).error.code, -32600);
@@ -441,6 +428,11 @@ test('root claude-code consults codex; the child inherits the chain, not the cal
     assert.equal(asked.job.status, 'completed', JSON.stringify(asked));
     assert.equal(asked.job.sessionId, '01a1119d-5fcc-7880-bfd6-0fb84f99c67f');
     const result = await rpc(server, 'peer_result', { jobId: asked.job.jobId });
+    const checked = await rpc(server, 'peer_check', { jobId: asked.job.jobId });
+    for (const job of [asked.job, checked.job, result.job]) {
+      for (const field of ['boardBinding', 'workspace', 'lastVerifiableStep', 'workerClaim', 'stepSequence',
+        'liveSteps', 'lastHostEventAt', 'stdoutBytes', 'stderrBytes']) assert.equal(Object.hasOwn(job, field), false, field);
+    }
     const echo = JSON.parse(result.finalMessage.replace(/^CODEX-ECHO /, ''));
     assert.equal(echo.self, 'codex');
     assert.equal(echo.chain, 'claude-code>codex');
@@ -819,7 +811,7 @@ test('bin/peer-mcp.mjs speaks MCP over real stdio and exits when stdin closes', 
     assert.equal(await exited, 0);
     assert.equal(replies.find((r) => r.id === 1).result.serverInfo.name, 'agent-peer');
     assert.equal(replies.find((r) => r.id === null).error.code, -32700);
-    assert.equal(replies.find((r) => r.id === 2).result.tools.length, 14);
+    assert.equal(replies.find((r) => r.id === 2).result.tools.length, 15);
     const caps = replies.find((r) => r.id === 3).result.structuredContent;
     if (lacksProcessTableAccess()) {
       assert.equal(caps.contextError.code, 'PEER_LINEAGE_UNAVAILABLE');

@@ -307,6 +307,8 @@ test('peer configs share a preexisting stateDir, use their own credentials and p
   assert.equal(overlap.controllers.find((entry) => entry.id === 'legacy').admin, true);
   assert.deepEqual(final.controllers.map((entry) => entry.id), ['claude-code', 'codex', 'operator']);
   assert.equal(path.resolve(overlap.identityMigrationBackupDirectory), path.resolve(config.identity.migrationBackupDirectory));
+  assert.equal(overlap.boardStateDir, claudePeer.stateDir);
+  assert.equal(final.boardStateDir, codexPeer.stateDir);
   assert.equal(await exists(config.identity.migrationBackupDirectory), true);
   loadControllerRegistry(overlap.controllers);
   loadControllerRegistry(final.controllers);

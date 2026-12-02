@@ -38,6 +38,7 @@ const observationSchema = `
   CREATE INDEX board_events_tree ON board_events(tree_id,seq);
   CREATE INDEX board_events_worker ON board_events(worker_id,seq);
 `;
+const unconsumedIndex = 'CREATE INDEX IF NOT EXISTS commands_unconsumed ON commands(owner) WHERE consumed=0;';
 const commandSchema = `
   CREATE TABLE commands (
     command_id TEXT PRIMARY KEY, issuer TEXT NOT NULL, caller_worker_id TEXT,
@@ -48,6 +49,7 @@ const commandSchema = `
     consumed INTEGER NOT NULL DEFAULT 0 CHECK(consumed IN (0,1))
   ) STRICT;
   CREATE INDEX commands_mailbox ON commands(owner,root_task,target,consumed);
+  ${unconsumedIndex}
   CREATE TABLE command_receipts (
     command_id TEXT NOT NULL REFERENCES commands(command_id), n INTEGER NOT NULL CHECK(n >= 1),
     at INTEGER NOT NULL, status TEXT NOT NULL CHECK(status IN ('received','owner_claimed','dispatched',
@@ -58,7 +60,7 @@ const commandSchema = `
     harness TEXT NOT NULL CHECK(harness IN ('codex','claude-code','antigravity','dsh')),
     session_id TEXT NOT NULL, holder TEXT NOT NULL,
     reason TEXT NOT NULL CHECK(reason IN ('parked','dirty_workspace','cleanup_claim','cleaned')),
-    at INTEGER NOT NULL, CHECK((holder='') = (reason IN ('cleanup_claim','cleaned'))),
+    at INTEGER NOT NULL, claim TEXT, CHECK((holder='') = (reason IN ('cleanup_claim','cleaned'))),
     PRIMARY KEY(harness,session_id,holder,reason)
   ) STRICT;
   PRAGMA user_version=2;
@@ -108,7 +110,29 @@ export class BoardStore {
       // Only a writer takes the migration lock. A WAL reader can open during a write.
       this.#transaction(readOnly ? 'BEGIN' : 'BEGIN IMMEDIATE', () => {
         const { user_version: version } = this.#db.prepare('PRAGMA user_version').get();
-        if (version === 2 || (readOnly && version === 1)) return;
+        if (version === 2) {
+          if (!readOnly) {
+            this.#db.exec(unconsumedIndex);
+            if (!this.#db.prepare("SELECT 1 FROM pragma_table_info('session_pins') WHERE name='claim'").get()) {
+              this.#db.exec('ALTER TABLE session_pins ADD COLUMN claim TEXT');
+              // Original v2 pinned even a desktop adapter's final unsupported receipt.
+              const unsupported = this.#db.prepare(`SELECT w.worker_id,w.harness,w.facts FROM workers w
+                JOIN commands c ON c.command_id=json_extract(w.facts,'$.preempt.commandId')
+                  AND c.target=w.worker_id AND c.expected_attempt_id=w.attempt_id AND c.action='preempt'
+                WHERE json_extract(w.facts,'$.preempt.status')='unsupported'
+                  AND (SELECT status FROM command_receipts WHERE command_id=c.command_id ORDER BY n DESC LIMIT 1)='unsupported'`).all();
+              for (const w of unsupported) {
+                const facts = JSON.parse(w.facts);
+                const state = facts.preempt.previousState ?? (facts.parkedReason ? 'parking' : 'running');
+                delete facts.preempt;
+                this.#db.prepare("DELETE FROM session_pins WHERE harness=? AND holder=? AND reason='dirty_workspace'").run(w.harness,w.worker_id);
+                this.#db.prepare('UPDATE workers SET facts=?,state=?,as_of=? WHERE worker_id=?').run(JSON.stringify(facts),state,this.#now(),w.worker_id);
+              }
+            }
+          }
+          return;
+        }
+        if (readOnly && version === 1) return;
         if (!readOnly && version === 1) {
           this.#db.exec(commandSchema);
           return;

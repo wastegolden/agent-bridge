@@ -3,6 +3,7 @@ import { TaskStore } from './store.mjs';
 import { BridgeService } from './service.mjs';
 import { DshAdapter } from './dsh-adapter.mjs';
 import { WorkspaceManager } from './workspaces.mjs';
+import { assertTaskWorkspaceAvailable } from './board/preempt.mjs';
 import { createMcpHandler } from './mcp.mjs';
 import { loadControllerRegistry, isAbsoluteLocalPath } from './controller-auth.mjs';
 import { fail } from './contracts.mjs';
@@ -17,6 +18,7 @@ import { SupervisorProjectRuntime, normalizeProjectConfig } from './long-task.mj
 export async function mountBridge(ctx,config={}){
  const root=config.dataDirectory??(process.env.DSH_HOME?path.join(process.env.DSH_HOME,'codex-bridge-v1'):null);
  if(!root||!path.isAbsolute(root))fail('CONFIG_REQUIRED','Absolute dataDirectory or DSH_HOME required');
+ if(config.boardStateDir!==undefined&&!isAbsoluteLocalPath(config.boardStateDir))fail('INVALID_CONFIG','boardStateDir must be an absolute local directory');
  if(['token','credentialFile','tokenEnv'].some(key=>Object.hasOwn(config,key)))fail('CONTROLLER_CONFIG_INVALID','Legacy authentication configuration must be migrated',{field:'controllers',expected:'controller credentials without token, credentialFile or tokenEnv'});
  const registry=loadControllerRegistry(config.controllers);
  if(config.identityMigrationBackupDirectory!==undefined&&!isAbsoluteLocalPath(config.identityMigrationBackupDirectory))fail('CONTROLLER_CONFIG_INVALID','Invalid migration backup directory',{field:'identityMigrationBackupDirectory',expected:'absolute local directory path'});
@@ -77,8 +79,10 @@ export async function mountBridge(ctx,config={}){
  const projectConfig=normalizeProjectConfig(config.supervisorProjects);
  projects=new SupervisorProjectRuntime({store,supervisor,config:projectConfig});
  adapter=new DshAdapter(ctx,{...config,ownerId,supervisor,projects,supervisorProjects:projectConfig,commandJobs:commandProfiles??undefined});
- const workspaces=new WorkspaceManager({root:path.join(root,'workspaces'),git:config.gitExecutable??'git'});
- service=new BridgeService({store,adapter,workspaces,profiles:config.profiles??policy.profiles,skills:config.skills??policy.skills,maxConcurrent,routeLimits:config.routeLimits??{},defaults:config.defaultModel,retention:config.retention,supervisor,projects});
+ const boardStateDir=config.boardStateDir??root;
+ const workspaces=new WorkspaceManager({root:path.join(root,'workspaces'),git:config.gitExecutable??'git',
+  beforeMutation:(id,operation,target)=>assertTaskWorkspaceAvailable(boardStateDir,store.get(id),operation,target)});
+ service=new BridgeService({store,adapter,workspaces,boardStateDir,profiles:config.profiles??policy.profiles,skills:config.skills??policy.skills,maxConcurrent,routeLimits:config.routeLimits??{},defaults:config.defaultModel,retention:config.retention,supervisor,projects});
  projects.attach({service,workspaces,supervisor});
  // The controller need not poll the same process, so the producer status is exposed
  // for capability reporting without claiming a live runner or a proven transport.

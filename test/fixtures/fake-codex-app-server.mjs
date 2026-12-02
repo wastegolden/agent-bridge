@@ -154,6 +154,12 @@ function handle(message) {
       replyResult(id, {});
       return;
     }
+    case 'thread/read': {
+      const thread = threads.get(params.threadId);
+      if (thread && !thread.deleted) replyResult(id, { thread: { id: thread.threadId } });
+      else replyError(id, -32602, `thread not found: ${params.threadId}`);
+      return;
+    }
     case 'thread/delete': {
       threadOf(params.threadId).deleted = true;
       replyResult(id, {});

@@ -52,7 +52,7 @@ test('initializes the STRICT v2 tables, indexes and foreign keys in board.sqlite
   assert.deepEqual(db.prepare("SELECT name FROM pragma_table_list WHERE strict=1 ORDER BY name").all()
     .map(r => r.name), ['board_events', 'command_receipts', 'commands', 'session_pins', 'workers']);
   assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL ORDER BY name").all()
-    .map(r => r.name), ['board_events_tree', 'board_events_worker', 'commands_mailbox', 'workers_children', 'workers_tree']);
+    .map(r => r.name), ['board_events_tree', 'board_events_worker', 'commands_mailbox', 'commands_unconsumed', 'workers_children', 'workers_tree']);
   assert.throws(() => store.upsertWorker({ ...worker, parentWorkerId: 'absent' }), /FOREIGN KEY/);
   assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);

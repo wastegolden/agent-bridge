@@ -6,6 +6,7 @@
       "tool_timeout_sec": 75,
       "default_tools_approval_mode": "approve",
       "env_vars": [
+        "CODEX_THREAD_ID",
         "DSH_MCP_TOKEN",
         "DSH_BRIDGE_CREDENTIAL_FILE",
         "DSH_BRIDGE_DELEGATED",
@@ -30,6 +31,7 @@
         "AGENT_PEER_CONFIG": ""
       },
       "env_vars": [
+        "CODEX_THREAD_ID",
         "DSH_MCP_TOKEN",
         "DSH_BRIDGE_CREDENTIAL_FILE",
         "DSH_BRIDGE_DELEGATED",

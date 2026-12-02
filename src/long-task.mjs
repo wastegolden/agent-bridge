@@ -37,6 +37,7 @@
 
 import path from 'node:path'
 import { createHash } from 'node:crypto'
+import { renderBoardDelivery } from './context.mjs'
 import { TERMINAL, digest, fail, isWithin, resolvedPath } from './contracts.mjs'
 
 export const PROJECT_SCHEMA_VERSION = 1
@@ -819,6 +820,7 @@ export function buildRoundPrompt(packet, task) {
     `title: ${packet.title}`,
     `objective: ${packet.objective}`,
     `aggregate of the completed wave: ${decision.status}`,
+    ...(task.boardDelivery ? [renderBoardDelivery(task.boardDelivery)] : []),
     ...(Array.isArray(decision.reasons) ? decision.reasons.slice(0, 4).map((reason) => `  reason: ${reason}`) : []),
     ...(unfrozen ? ['plan state: NOT frozen yet; this bounded round must complete the plan before the host dispatches any worker.'] : []),
     'Workers (real persisted state; read a full result with dsh_supervisor_worker_result):'
@@ -1367,7 +1369,7 @@ export class SupervisorProjectRuntime {
    * retained. The SAME project record continues: no task copy, no budget reset and no
    * deadline extension. Idempotent by `requestId`.
    */
-  resumeRequest({ taskId, requestId, reason } = {}) {
+  resumeRequest({ taskId, requestId, reason, boardDelivery } = {}) {
     const task = this.#requireProject(taskId)
     const project = task.project
     if (project.grant.pause !== true) {
@@ -1392,6 +1394,9 @@ export class SupervisorProjectRuntime {
       ? null
       : (prior !== null && prior.requestId === requestKey ? prior : (history.find((item) => item?.requestId === requestKey) ?? null))
     if (recorded !== null) {
+      if (boardDelivery && digest(boardDelivery) !== recorded.deliveryHash) {
+        throw projectError('project/resume-conflict', 'This request already binds a different Board delivery', {})
+      }
       return { accepted: recorded.outcome === 'resumed', replay: true, resumed: recorded.outcome === 'resumed', outcome: recorded.outcome, code: recorded.code ?? null, status: this.#store.get(taskId).status }
     }
     // A NEW request id at the bounded history capacity is typed-refused BEFORE any
@@ -1409,7 +1414,7 @@ export class SupervisorProjectRuntime {
     const fresh = this.#store.get(taskId)
     const freshProject = fresh.project
     const resumeRecord = (outcome, code) => {
-      this.#recordResumeRequest(freshProject, { requestId, outcome, code, reason, roundIndex: freshProject.roundsUsed ?? 0 })
+      this.#recordResumeRequest(freshProject, { requestId, outcome, code, reason, boardDelivery, roundIndex: freshProject.roundsUsed ?? 0 })
       this.#save(taskId, freshProject, outcome === 'resumed' ? 'project/resumed' : 'project/resume-refused', { code: code ?? null })
       return this.#store.get(taskId)
     }
@@ -1456,15 +1461,17 @@ export class SupervisorProjectRuntime {
       // locally by the adapter (no prompt crossed the boundary).
       resuming: { requestId: nonBlank(requestId) ? requestId.trim() : null, at: this.#now(), roundIndex: roundsUsed + 1 }
     }
-    this.#recordResumeRequest(freshProject, { requestId, outcome: 'resumed', code: null, reason, roundIndex: roundsUsed })
+    this.#recordResumeRequest(freshProject, { requestId, outcome: 'resumed', code: null, reason, boardDelivery, roundIndex: roundsUsed })
     freshProject.seriousIssue = null
     // A project whose FIRST dispatch never crossed the host boundary is continued by
     // re-queuing the SAME task (the real drain starts round 1); an already-dispatched
     // project returns to its waiting boundary and the runtime decides the next step.
     const neverDispatched = fresh.dispatchStarted !== true && fresh.dispatchPending !== true && !nonBlank(fresh.sessionId) && !Number.isFinite(fresh.dispatchReceiptAt)
     freshProject.status = neverDispatched ? (freshProject.frozenAt === null ? 'planning' : 'frozen') : 'dispatching'
-    this.#save(taskId, freshProject, 'project/resumed', { requestId: nonBlank(requestId) ? requestId.trim() : null, roundIndex: roundsUsed })
-    this.#store.update(taskId, { status: neverDispatched ? 'queued' : PROJECT_WAITING, phase: 'project', endedAt: null, error: null })
+    this.#store.update(taskId, { project: freshProject, status: neverDispatched ? 'queued' : PROJECT_WAITING,
+      phase: 'project', endedAt: null, error: null, ...(boardDelivery || fresh.boardDelivery ? { boardDelivery: boardDelivery ?? null } : {}) })
+    this.#store.event(taskId, { type: 'project/resumed', projectStatus: freshProject.status,
+      requestId: nonBlank(requestId) ? requestId.trim() : null, roundIndex: roundsUsed })
     // A real timer is re-armed on the SAME immutable anchor; nothing is extended.
     this.#armDeadline(taskId)
     if (neverDispatched && this.#service !== null && typeof this.#service.kick === 'function') this.#service.kick()
@@ -2413,7 +2420,7 @@ export class SupervisorProjectRuntime {
    * (or a repeated request) can never be replayed as its superseded outcome. The FIRST
    * request reason wins because an id is only recorded when it is first processed.
    */
-  #recordResumeRequest(project, { requestId, outcome, code = null, reason = null, roundIndex = null } = {}) {
+  #recordResumeRequest(project, { requestId, outcome, code = null, reason = null, boardDelivery, roundIndex = null } = {}) {
     const id = nonBlank(requestId) ? requestId.trim() : null
     const prior = Array.isArray(project.control?.resumeHistory) ? project.control.resumeHistory : []
     const previous = id === null ? null : (prior.find((item) => item?.requestId === id) ?? null)
@@ -2423,6 +2430,7 @@ export class SupervisorProjectRuntime {
       outcome,
       code: code ?? null,
       roundIndex: Number.isInteger(roundIndex) ? roundIndex : (project.roundsUsed ?? 0),
+      ...(boardDelivery || previous?.deliveryHash ? { deliveryHash: boardDelivery ? digest(boardDelivery) : previous.deliveryHash } : {}),
       // The FIRST reason recorded for an id is the audit text and is never replaced by a
       // later same-id transition (an async local refusal keeps the original reason).
       reason: boundedText(reason, 200) || previous?.reason || null

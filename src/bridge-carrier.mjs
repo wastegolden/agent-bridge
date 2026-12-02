@@ -190,6 +190,7 @@ export function createCarrier({
   sidecarSpec = null,
   logger = null,
   watchdogEnabled = true,
+  getSubmissionTicket,
 } = {}) {
   const log = logger ?? createCarrierLogger();
   const state = { config: { enabled: false, reason: 'not loaded' }, armed: 0, refusals: 0, observed: 0 };
@@ -219,9 +220,12 @@ export function createCarrier({
     try {
       token = await resolveCarrierToken({ env, readFileImpl, credentialFile });
       if (token === null) throw new Error('DSH bridge credential unavailable');
+      const boardTicket = described?.name === 'bridge_submit' && getSubmissionTicket && env.DSH_BRIDGE_DISABLED !== '1'
+        ? await getSubmissionTicket() : null;
       const response = await fetchImpl(endpoint, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...bridgeViaHeaders(env) },
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...bridgeViaHeaders(env),
+          ...(boardTicket ? { 'X-Agent-Bridge-Board-Ticket':boardTicket } : {}) },
         body: line,
         signal: AbortSignal.timeout(upstreamTimeoutMs),
       });

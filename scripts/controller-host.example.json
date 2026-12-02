@@ -1,4 +1,5 @@
 {
+  "boardStateDir": "F:/temp/agent-bridge-upstream/deploy-p0b/state",
   "controllers": [
     {
       "id": "claude-code",
