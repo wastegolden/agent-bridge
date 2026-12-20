@@ -1,0 +1,41 @@
+{
+  "description": "Relay only explicitly paired Agent Bridge discussions.",
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${PLUGIN_ROOT}/bin/discuss.mjs\" codex",
+            "commandWindows": "node \"$env:PLUGIN_ROOT/bin/discuss.mjs\" codex",
+            "timeout": 8
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${PLUGIN_ROOT}/bin/discuss.mjs\" codex",
+            "commandWindows": "node \"$env:PLUGIN_ROOT/bin/discuss.mjs\" codex",
+            "timeout": 8
+          }
+        ]
+      }
+    ],
+    "Interrupt": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${PLUGIN_ROOT}/bin/discuss.mjs\" codex",
+            "commandWindows": "node \"$env:PLUGIN_ROOT/bin/discuss.mjs\" codex",
+            "timeout": 3
+          }
+        ]
+      }
+    ]
+  }
+}

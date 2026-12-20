@@ -8,7 +8,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { isDeepStrictEqual } from 'node:util';
 import { pathToFileURL } from 'node:url';
-import { identityLayout, validateConfig } from './deploy-local.mjs';
+import { CODEX_DISCUSSION_HOOK, DISCUSSION_RUNTIME, identityLayout, validateConfig } from './deploy-local.mjs';
 import { stripBridgeCredentials } from '../src/bridge-credentials.mjs';
 
 export const DEFAULT_BACKUP_ROOT = 'F:/temp/agent-bridge-upstream/deploy-p0b/client-backups';
@@ -174,13 +174,16 @@ export async function planClientSwitch(config, options = {}) {
 
   const codexTemplate = parseJson(await read(path.join(sourceDir, '.codex-mcp.json'), false));
   const codexManifestTemplate = parseJson(await read(path.join(sourceDir, '.codex-plugin', 'plugin.json'), false));
-  for (const dir of new Set([codexDir, ...(config.codexPluginDir ? [config.codexPluginDir] : [])])) {
+  const codexDirs = new Set([codexDir, ...(config.codexPluginDir ? [config.codexPluginDir] : [])]);
+  const hasDiscussion = codexManifestTemplate.hooks === CODEX_DISCUSSION_HOOK;
+  for (const dir of codexDirs) {
     const manifestRecord = await read(path.join(dir, '.codex-plugin', 'plugin.json'));
     const creatingSource = !manifestRecord.exists && keyPath(dir) !== keyPath(codexDir);
     const manifest = creatingSource ? structuredClone(codexManifestTemplate) : parseJson(manifestRecord);
     if (manifest.name !== codexName) fail('Codex installed/source directory does not contain the expected plugin.');
     manifest.version = codexManifestTemplate.version;
     manifest.description = codexManifestTemplate.description;
+    if (hasDiscussion) manifest.hooks = CODEX_DISCUSSION_HOOK;
     const relative = manifest.mcpServers;
     if (typeof relative !== 'string' || !['./.codex-mcp.json', './.mcp.json'].includes(slash(relative))) fail('Unsupported Codex MCP config location.');
     const loadedRecord = await read(path.join(dir, relative));
@@ -223,14 +226,26 @@ export async function planClientSwitch(config, options = {}) {
       }
     }
   }
-  for (const relative of assets) {
+  const copyAsset = async (relative, targets) => {
     const source = await snapshot(path.join(sourceDir, relative), false);
     if (!source.exists) fail('Prepared plugin runtime is incomplete.');
-    for (const dir of new Set([...claudeDirs, codexDir, ...(config.codexPluginDir ? [config.codexPluginDir] : [])])) {
+    for (const dir of targets) {
       if (keyPath(dir) === keyPath(sourceDir)) continue;
       const record = await read(path.join(dir, relative));
       if (record.content !== source.content) desired.set(keyPath(record.path), { path: record.path, exists: true, content: source.content });
     }
+  };
+  const allDirs = new Set([...claudeDirs, ...codexDirs]);
+  for (const relative of assets) await copyAsset(relative, allDirs);
+  // Older prepared packages have no discussion hooks. The two hosts load
+  // distinct entry points, while bin/ and src/ above supply the shared runtime.
+  if (hasDiscussion) {
+    if (!DISCUSSION_RUNTIME.every(relative => assets.includes(path.normalize(relative)))) {
+      fail('Prepared discussion runtime is incomplete.');
+    }
+    await copyAsset(CODEX_DISCUSSION_HOOK, codexDirs);
+    await copyAsset('hooks/hooks.json', claudeDirs);
+    await copyAsset('hooks/discussion.mjs', claudeDirs);
   }
   let stateDir;
   for (const id of ['claude', 'codex']) {

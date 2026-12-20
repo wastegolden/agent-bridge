@@ -4,7 +4,7 @@
 
 本文档面向需要完成完整部署、手工配置、参数调优或从旧版本迁移的用户。如果你只想快速了解 Agent Bridge 是什么、能用来做什么，请先看根目录的 [README.md](../README.md)。
 
-> 版本基线：**2.1.1**（Node.js 24+，已在 Windows + DSH 0.2.0-rc.2 验证）。
+> 版本基线：**2.2.0**（Node.js 24+，已在 Windows + DSH 0.2.0-rc.2 验证）。
 
 ---
 
@@ -281,7 +281,7 @@ Antigravity 支持双向协作：既可作为**根主控**，也可通过无头 
 
 ## 7. 安装后验证与双向冒烟
 
-1. **检查 DSH 宿主连接**：调用 `bridge_capabilities`，确认 `version` 为 `2.1.1`，`controllerIdentity.enabled` 为 `true`、`schemaVersion` 为 `1`，且 `self` / `admin` 与当前控制器一致。
+1. **检查 DSH 宿主连接**：调用 `bridge_capabilities`，确认 `version` 为 `2.2.0`，`controllerIdentity.enabled` 为 `true`、`schemaVersion` 为 `1`，且 `self` / `admin` 与当前控制器一致。
 2. **检查对端调用能力**：调用 `peer_capabilities`，确认 `self` 与当前客户端一致（`claude-code` / `codex` / `antigravity`），`chain` 反映当前位置，且目标 peer 的模式与默认模型/思考强度列表符合预期。
 3. **验证环境清洁**：确认用户级和根进程级环境变量中已清除旧的 `DSH_MCP_TOKEN`，配置生效前已完全重启桌面端应用。
 4. **双向 delegate 冒烟（可选，强烈建议升级后做一次）**：

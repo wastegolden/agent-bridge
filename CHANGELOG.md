@@ -1,3 +1,9 @@
+# 2.2.0 (2026-12-21)
+
+- Pair two existing local Codex App and Claude Desktop Code chats with a one-time code. Interject in either window, pause, resume or disconnect.
+- Keep discussions independent of the peer task ledger. Bound automatic exchanges and discard superseded replies.
+- Include the host-specific discussion hooks and shared Node.js entry point in local exports and client upgrades.
+
 # 2.1.1 (2026-11-21)
 
 - Opting into Antigravity during an upgrade now adds missing peer settings to existing per-controller and shared configurations. User overrides are preserved.

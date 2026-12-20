@@ -11,7 +11,7 @@ const PROCESS = 'process-secret-for-client-switch-test';
 const json = (value) => `${JSON.stringify(value, null, 2)}\n`;
 const slash = (value) => value.replaceAll('\\', '/');
 
-async function fixture(t) {
+async function fixture(t, { legacy = false } = {}) {
   const dir = testDir(t, 'client-switch');
   const config = { deployRoot: path.join(dir, '部署 source'), nodePath: process.execPath, bridgeUrl: 'http://127.0.0.1:3080/mcp/test',
     identity: { credentialDirectory: path.join(dir, '凭据 files'), migrationBackupDirectory: path.join(dir, 'db-backups') },
@@ -25,6 +25,12 @@ async function fixture(t) {
   const template = JSON.parse(await readFile(new URL('../.claude-plugin/plugin.json', import.meta.url), 'utf8'));
   const codexTemplate = JSON.parse(await readFile(new URL('../.codex-mcp.json', import.meta.url), 'utf8'));
   const codexManifest = JSON.parse(await readFile(new URL('../.codex-plugin/plugin.json', import.meta.url), 'utf8'));
+  if (legacy) delete codexManifest.hooks;
+  else {
+    for (const file of ['bin/discuss.mjs', 'src/discussion/codex.mjs', 'src/discussion/room.mjs', 'hooks/codex-discussion.json', 'hooks/hooks.json', 'hooks/discussion.mjs']) {
+      await put(path.join(sourceDir, file), file);
+    }
+  }
   await put(path.join(sourceDir, '.claude-plugin/plugin.json'), template);
   await put(path.join(sourceDir, '.codex-mcp.json'), codexTemplate);
   await put(path.join(sourceDir, '.codex-plugin/plugin.json'), codexManifest);
@@ -33,7 +39,7 @@ async function fixture(t) {
   await put(path.join(sourceDir, 'src/runtime.mjs'), '// current runtime');
   await put(path.join(sourceDir, 'skills/example/SKILL.md'), 'current skill');
   await put(path.join(sourceDir, 'dsh-host/index.cjs'), '// current host entry');
-  await put(path.join(sourceDir, 'package.json'), { name: 'agent-bridge', version: '2.1.1' });
+  await put(path.join(sourceDir, 'package.json'), { name: 'agent-bridge', version: '2.2.0' });
   const oldManifest = structuredClone(template);
   oldManifest.mcpServers.dsh_project = { type: 'http', url: 'http://127.0.0.1:1/old', headers: { Authorization: `Bearer ${LEGACY}` } };
   oldManifest.mcpServers.agent_peer.env = { KEEP_ENV: 'keep', dsh_mcp_token: LEGACY, AGENT_BRIDGE_CHAIN: 'old-root' };
@@ -45,6 +51,7 @@ async function fixture(t) {
   await put(settingsPath, { model: 'keep', enabledPlugins: { 'agent-bridge@agent-bridge-local': true, other: true },
     pluginConfigs: { 'agent-bridge@agent-bridge-local': { outsideOptions: 123, options: { custom: 'keep', peer_config: 'old', dsh_bridge_url: 'old' } }, other: { options: { keep: true } } } });
   await put(path.join(options.codexHome, 'config.toml'), '# preserve bytes\n[plugins."agent-bridge@personal"]\nenabled = true\n[other]\nvalue = "keep"\n');
+  delete codexManifest.hooks; // The existing installation predates discussion support.
   for (const target of [codexDir, config.codexPluginDir]) {
     await put(path.join(target, '.codex-plugin/plugin.json'), codexManifest);
     await put(path.join(target, '.codex-mcp.json'), { top: 'keep', mcpServers: {
@@ -329,11 +336,40 @@ test('ambiguous Codex caches require an explicit installed path and older instal
   await f.put(manifestPath, manifest);
   const options = { ...f.options, codexCacheDir: f.codexDir, dryRun: false };
   const result = await switchClients(options, f.deps);
-  assert.equal(JSON.parse(await readFile(manifestPath, 'utf8')).version, '2.1.1');
+  assert.equal(JSON.parse(await readFile(manifestPath, 'utf8')).version, '2.2.0');
   assert.equal(await readFile(path.join(f.claudeDir, 'src/runtime.mjs'), 'utf8'), '// current runtime');
   await switchClients({ rollback: result.backupDirectory, dryRun: false }, f.deps);
   assert.equal(JSON.parse(await readFile(manifestPath, 'utf8')).version, '1.7.0');
   assert.equal(await stat(path.join(f.claudeDir, 'src/runtime.mjs')).catch(() => null), null);
+});
+
+test('discussion entry points follow the host, including upgrades and rollback of older caches', async (t) => {
+  const f = await fixture(t);
+  const result = await switchClients({ ...f.options, dryRun: false }, f.deps);
+  const manifest = async (dir) => JSON.parse(await readFile(path.join(dir, '.codex-plugin/plugin.json'), 'utf8'));
+  for (const dir of [f.codexDir, f.config.codexPluginDir]) {
+    assert.equal((await manifest(dir)).hooks, './hooks/codex-discussion.json');
+    assert.equal(await readFile(path.join(dir, 'hooks/codex-discussion.json'), 'utf8'), 'hooks/codex-discussion.json');
+    assert.equal(await stat(path.join(dir, 'hooks/hooks.json')).catch(() => null), null);
+  }
+  for (const file of ['hooks/hooks.json', 'hooks/discussion.mjs']) {
+    assert.equal(await readFile(path.join(f.claudeDir, file), 'utf8'), file);
+  }
+  for (const dir of [f.codexDir, f.config.codexPluginDir, f.claudeDir]) {
+    for (const file of ['bin/discuss.mjs', 'src/discussion/codex.mjs', 'src/discussion/room.mjs']) {
+      assert.equal(await readFile(path.join(dir, file), 'utf8'), file);
+    }
+  }
+  await switchClients({ rollback: result.backupDirectory, dryRun: false }, f.deps);
+  assert.equal((await manifest(f.codexDir)).hooks, undefined);
+  assert.equal(await stat(path.join(f.claudeDir, 'hooks/discussion.mjs')).catch(() => null), null);
+  assert.equal(await stat(path.join(f.codexDir, 'hooks/codex-discussion.json')).catch(() => null), null);
+});
+
+test('client switch accepts legacy prepared packages without discussion assets', async (t) => {
+  const f = await fixture(t, { legacy: true });
+  const plan = await planClientSwitch(f.config, f.options);
+  assert.equal(plan.changes.some((entry) => slash(entry.path).includes('/hooks/')), false);
 });
 
 test('active Codex config wins over a stale inactive target and unrelated unique settings survive', async (t) => {

@@ -48,14 +48,20 @@ async function readJson(file) {
   return JSON.parse(await fsp.readFile(file, 'utf8'));
 }
 
-async function makePackage(root) {
+async function makePackage(root, { legacy = false } = {}) {
   await fsp.mkdir(root, { recursive: true });
   const plugin = await fsp.readFile(path.join(REPO_ROOT, '.claude-plugin', 'plugin.json'), 'utf8');
   const codexMcp = await fsp.readFile(path.join(REPO_ROOT, '.codex-mcp.json'), 'utf8');
-  const codexPlugin = await fsp.readFile(path.join(REPO_ROOT, '.codex-plugin', 'plugin.json'), 'utf8');
+  const codexPlugin = await readJson(path.join(REPO_ROOT, '.codex-plugin', 'plugin.json'));
+  if (legacy) delete codexPlugin.hooks;
+  else {
+    for (const file of ['bin/discuss.mjs', 'src/discussion/codex.mjs', 'src/discussion/room.mjs', 'hooks/codex-discussion.json', 'hooks/hooks.json', 'hooks/discussion.mjs']) {
+      await writeFile(path.join(root, file), file);
+    }
+  }
   await writeFile(path.join(root, '.claude-plugin', 'plugin.json'), plugin);
   await writeFile(path.join(root, '.codex-mcp.json'), codexMcp);
-  await writeFile(path.join(root, '.codex-plugin', 'plugin.json'), codexPlugin);
+  await writeFile(path.join(root, '.codex-plugin', 'plugin.json'), JSON.stringify(codexPlugin));
   await writeFile(path.join(root, 'bin', 'bridge.mjs'), '// test carrier\n');
   await writeFile(path.join(root, 'bin', 'peer-mcp.mjs'), '// test peer server\n');
   await writeFile(path.join(root, 'skills', 'dsh-project-execution', 'SKILL.md'), '---\nname: dsh-project-execution\n---\n');
@@ -221,6 +227,26 @@ test('prepare-only creates missing identity artifacts without installing client 
   }
   for (const dir of ['plugin', 'plugin.prev', '.claude-plugin']) assert.equal(await exists(path.join(config.deployRoot, dir)), false);
   assert.equal(await exists(config.codexPluginDir), false);
+});
+
+test('deploy keeps the Codex discussion hook self-contained and supports older packages', async (t) => {
+  for (const legacy of [false, true]) {
+    const sandbox = testDir(t, 'controller-deploy');
+    const packageRoot = await makePackage(path.join(sandbox, 'package'), { legacy });
+    const config = makeConfig(sandbox);
+    await runDeploy(config, packageRoot, { spawnImpl: () => assert.fail('unexpected app invocation') });
+    const manifest = await readJson(path.join(config.codexPluginDir, '.codex-plugin/plugin.json'));
+    assert.equal(manifest.hooks, legacy ? undefined : './hooks/codex-discussion.json');
+    for (const file of ['bin/discuss.mjs', 'src/discussion/codex.mjs', 'src/discussion/room.mjs', 'hooks/codex-discussion.json']) {
+      const dest = path.join(config.codexPluginDir, file);
+      if (legacy) assert.equal(await exists(dest), false);
+      else assert.equal(await fsp.readFile(dest, 'utf8'), file);
+    }
+    for (const file of ['hooks/hooks.json', 'hooks/discussion.mjs']) {
+      assert.equal(await exists(path.join(config.codexPluginDir, file)), false);
+      assert.equal(await exists(path.join(config.deployRoot, 'plugin', file)), !legacy);
+    }
+  }
 });
 
 test('a missing legacy token file is refused with the final-cutover instruction', async (t) => {

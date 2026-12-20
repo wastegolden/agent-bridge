@@ -4,9 +4,24 @@
 
 **Let Claude Code, Codex, Antigravity, and DeepSeek Harness (DSH) collaborate like a disciplined engineering team — with the single AI you are talking to staying strictly in charge.**
 
-> Version `2.1.1` · MIT License · Independent open-source project, not affiliated with or endorsed by Anthropic, OpenAI, Google, or DeepSeek.
+> Version `2.2.0` · MIT License · Independent open-source project, not affiliated with or endorsed by Anthropic, OpenAI, Google, or DeepSeek.
 
 ---
+
+## Discuss in two open desktop chats
+
+Use the same OS account on one computer with Codex App and a local Code session in Claude Desktop. Both apps need the plugin and Node.js 24. Use a Codex build with `codex queue` and a Claude Code build with Mods. Review the three Agent Bridge hooks in Codex Settings under Hooks. Run `/reload-plugins` in Claude Code. If necessary, restart the apps and reopen the same conversations.
+
+1. Send `BRG 配对` in Codex for an eight-digit, single-use code valid for five minutes.
+2. Send `BRG 加入 12345678` in Claude with your code. The pair starts paused.
+3. Send `BRG 讨论 Which assumption should we test first?` in either window. Speak normally in either chat to interject. The local assistant sends your text together with its final answer. A new contribution supersedes outstanding replies, even if the old generation finishes locally.
+4. Send `BRG 暂停` to pause, `BRG 继续 More context` to resume, `BRG 状态` for status or `BRG 断开` to disconnect. Use `BRG 收取` on the receiving side to pick up a pending message manually.
+
+Each round pauses after six relays or ten idle minutes. Pairing expires after one hour. Claude checks every three seconds while paired. Codex drains its local queue when available. Set `AGENT_BRIDGE_CODEX_BIN` in Claude's environment to the full path to `codex.exe` if discovery fails.
+
+**While active, new contributions and final answers go to the other model provider.** Pause before discussing private matters. Only text is relayed. Prompts over 3,000 characters or answers over 6,000 pause forwarding. The plugin does not read conversation histories, share files, change working directories or transfer tool permissions. Pairing and outstanding text are stored in `%LOCALAPPDATA%\agent-bridge\discussion\rooms.sqlite` on Windows. Disconnecting removes the record. Expired pairs are cleaned up on the next access. Each host keeps its own chat history.
+
+Discussion is independent of delegation. The plugin instructs the model to treat incoming text as untrusted discussion material. Disconnect before requesting actions in the chosen controller.
 
 ## What It Does (in Plain English)
 
@@ -125,7 +140,7 @@ node scripts/install.mjs --source <this-repo> --profile <DSH_HOME>/profiles/web 
 
 4. **Fully quit and restart** your desktop apps / CLIs, then verify in two quick calls:
    - Call `peer_capabilities`: confirm `self` (`claude-code` / `codex` / `antigravity`) and the callable peer list.
-   - If using DSH, call `bridge_capabilities`: confirm version `2.1.1` and `controllerIdentity.enabled: true`.
+   - If using DSH, call `bridge_capabilities`: confirm version `2.2.0` and `controllerIdentity.enabled: true`.
 
 > For full JSON config templates, installing Claude Code from GitHub, manual Codex setup, Antigravity options, upgrading older installs, and the full 29-tool inventory, see **[Detailed Setup, Configuration & Technical Reference](docs/setup-and-reference.en.md)**.
 

@@ -72,6 +72,8 @@ import { writeFileAtomic } from './install.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const PACKAGE_ROOT = path.resolve(HERE, '..');
+export const CODEX_DISCUSSION_HOOK = './hooks/codex-discussion.json';
+export const DISCUSSION_RUNTIME = ['bin/discuss.mjs', 'src/discussion/codex.mjs', 'src/discussion/room.mjs'];
 export const CONTROLLER_TOKEN_NAMES = Object.freeze({
   claude: 'claude-code.token',
   codex: 'codex.token',
@@ -799,6 +801,13 @@ export async function deploy(options = {}) {
       // also read by Claude Code); the machine copy uses its own .mcp.json.
       const codexManifest = JSON.parse(await readFile(path.join(pluginDir, '.codex-plugin', 'plugin.json'), 'utf8'));
       codexManifest.mcpServers = './.mcp.json';
+      // Codex resolves hooks inside its own cached plugin. Keep Claude's
+      // auto-discovered hooks/hooks.json out of this minimal Codex export.
+      if (codexManifest.hooks === CODEX_DISCUSSION_HOOK) {
+        for (const relative of [...DISCUSSION_RUNTIME, CODEX_DISCUSSION_HOOK]) {
+          await cp(path.join(pluginDir, relative), path.join(config.codexPluginDir, relative));
+        }
+      }
       await writeJson(path.join(config.codexPluginDir, '.codex-plugin', 'plugin.json'), codexManifest);
     }
     step(`refreshed Codex plugin skills and manifest in ${config.codexPluginDir} (kept its .mcp.json)`);
