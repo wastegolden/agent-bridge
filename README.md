@@ -4,7 +4,7 @@
 
 **让 Claude Code、Codex、Antigravity 和 DeepSeek（DSH）像一支有纪律的工程团队一样互相协作，但全程只听你当前对话的这一个 AI 指挥。**
 
-> 当前版本 `2.2.0` · MIT 协议 · 独立开源项目，与 Anthropic、OpenAI、Google、DeepSeek 均无隶属或背书关系。
+> 当前版本 `2.2.1` · MIT 协议 · 独立开源项目，与 Anthropic、OpenAI、Google、DeepSeek 均无隶属或背书关系。
 
 ---
 
@@ -17,7 +17,16 @@
 3. 在任一边发 `BRG 讨论 哪个假设最值得先验证？`。之后可在任一边正常插话，当前窗口会把你的发言和它的最终答复一起转给对方。新发言会取代尚未送出的旧回复。已经开始的生成可能仍在原窗口完成。
 4. 随时单独发 `BRG 暂停`、`BRG 继续 补充内容`、`BRG 状态` 或 `BRG 断开`。自动提醒延迟时，可在接收窗口发 `BRG 收取`。同一条消息只会被接收一次。
 
-每轮最多自动转发六次，十分钟没有进展会暂停，配对一小时后失效。Claude 在配对期间每三秒检查一次，Codex 队列需要等应用收取。Windows 找不到 Codex CLI 时，可为 Claude 进程设置 `AGENT_BRIDGE_CODEX_BIN` 为 `codex.exe` 完整路径。
+**默认双方各发言四次，由发起讨论的窗口总结。** 两边分别计数，你的插话不占次数。双方发言结束后，指定窗口单独生成一次总结，讨论随即结束。总结不占发言次数，也不会触发对方继续回复。
+
+每次可在话题前指定次数、总结人或两者。省略的选项采用默认值。`Fable` 指 Claude。
+
+- `BRG 讨论 各2次 由Claude总结 哪个假设最值得先验证？`
+- `BRG 讨论 各三次 对方总结 怎么设计对照组？`
+
+暂停后发 `BRG 继续` 会沿用剩余次数和总结人。结束后再发 `BRG 讨论 话题` 开始新讨论。
+
+十分钟没有进展会暂停，配对一小时后失效。Claude 在配对期间每三秒检查一次，Codex 队列需要等应用收取。Windows 找不到 Codex CLI 时，可为 Claude 进程设置 `AGENT_BRIDGE_CODEX_BIN` 为 `codex.exe` 完整路径。
 
 **讨论期间两个窗口的新发言和最终答复会发给对方的模型服务。** 切换到私人话题前请先暂停。插件不读取历史对话，不同步目录、文件、工具权限或隐藏推理。仅发送文本，用户发言超过 3000 字符或答复超过 6000 字符时暂停。Windows 上，配对和待处理消息存于当前用户的 `%LOCALAPPDATA%\agent-bridge\discussion\rooms.sqlite`，断开时删除该配对记录，过期记录在下次访问时清理。应用各自保留自己的聊天记录。
 
@@ -140,7 +149,7 @@ node scripts/install.mjs --source <本仓库目录> --profile <DSH_HOME>/profile
 
 4. **完全退出并重启**对应的桌面端 / CLI，然后做两步快速验收：
    - 让 AI 调用 `peer_capabilities`：确认能正确识别自己（`claude-code` / `codex` / `antigravity`）和可调用的对端列表。
-   - 如已接入 DSH，调用 `bridge_capabilities`：确认返回版本 `2.2.0` 且 `controllerIdentity.enabled` 为 `true`。
+   - 如已接入 DSH，调用 `bridge_capabilities`：确认返回版本 `2.2.1` 且 `controllerIdentity.enabled` 为 `true`。
 
 > 完整的配置模板、从 GitHub 安装 Claude Code 插件、手工装 Codex、Antigravity 专项参数、旧版本平滑迁移以及全部 29 个 MCP 工具清单，见 **[详细安装、配置与技术参考](docs/setup-and-reference.md)**。
 

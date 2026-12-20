@@ -135,8 +135,8 @@ export function register(on, options) {
       $.ui.toast(unavailable)
       return next(e)
     }
-    if (!reply.active) s.pending = s.running = null
-    if (control && !reply.context && reply.info) return { drop: reply.info }
+    if (!reply.active || reply.routed) s.pending = s.running = null
+    if ((control || reply.routed) && !reply.context && reply.info) return { drop: reply.info }
     if (reply.info) $.ui.toast(reply.info)
     if (!reply.context) return next(e)
     // Submitting mid-turn queues a new prompt. Never attribute an old turn's

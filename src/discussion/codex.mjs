@@ -19,11 +19,11 @@ export function codexHook(input, dispatch) {
     if (name === 'UserPromptSubmit' && prompt) {
       // A wake-up is just an opaque reference. Only dispatch can authenticate
       // the destination, check freshness and consume the local pending item.
-      const { info, context } = marker
+      const { info, context, routed } = marker
         ? dispatch({ session, turn, event: 'accept', id: marker[1] })
         : dispatch({ session, turn, event: 'prompt', text: input.prompt });
       if (!context) {
-        if (marker || control) return block(info || 'BRG 已忽略失效的讨论通知或命令。');
+        if (marker || control || routed) return block(info || 'BRG 已忽略失效的讨论通知或命令。');
         return info ? { systemMessage: info } : {};
       }
       return {

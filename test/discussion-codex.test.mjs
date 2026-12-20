@@ -60,6 +60,12 @@ test('Codex does not swallow normal user input if a relay is paused', () => {
   }
 });
 
+test('Codex does not start a local answer for an interjection routed to the other window', () => {
+  const info = '补充已转交';
+  const out = codexHook({ ...prompt, prompt: '补充条件' }, () => ({ info, routed: true }));
+  assert.deepEqual(out, { decision: 'block', reason: info, systemMessage: info });
+});
+
 test('Codex forwards only final answers and never requests a continuation', () => {
   const seen = [];
   const dispatch = event => { seen.push(event); return { context: 'ignored' }; };

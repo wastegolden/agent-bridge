@@ -1,3 +1,8 @@
+# 2.2.1 (2026-12-21)
+
+- Set the number of turns per assistant and choose a summarizer for each desktop discussion. By default each side speaks four times and the initiating chat writes one separate summary.
+- Preserve remaining turns and the selected summarizer when resuming a paused discussion.
+
 # 2.2.0 (2026-12-21)
 
 - Pair two existing local Codex App and Claude Desktop Code chats with a one-time code. Interject in either window, pause, resume or disconnect.

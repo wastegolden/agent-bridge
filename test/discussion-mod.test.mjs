@@ -18,6 +18,7 @@ function desktop({ surfaces = ['desktop'], send, linked = false, accept } = {}) 
     if (r.text === 'BRG 断开') return { info: 'bye', paired: false };
     if (r.text === 'BRG 加入 12345678') return { info: 'linked', paired: true };
     if (r.text === 'long') return { info: 'too long', paired: true };
+    if (r.text === 'redirect') return { info: 'routed', paired: true, active: true, routed: true };
     return { paired: true, active: true, context: 'guidance' };
   };
   const $ = {
@@ -105,6 +106,16 @@ test('Mid-turn correction supersedes the old reply, interruption and pure info p
   assert.equal(d.toasts.at(-1), 'too long');
   await d.fire('session.end');
   assert.equal(d.polling(), false);
+});
+
+test('Claude routes a correction to the remaining speaker without a local model turn', async () => {
+  const d = desktop({ linked: true });
+  await d.fire('session.start');
+  assert.equal((await d.prompt('redirect')).drop, 'routed');
+  assert.equal(d.polling(), true);
+  await d.start('unrelated', 'redirect');
+  await d.finish('unrelated');
+  assert.deepEqual(d.requests.map(r => r.event), ['status', 'prompt']);
 });
 
 test('Claude refusals to queue a notice restore it for manual pickup without a retry loop', async () => {

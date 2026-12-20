@@ -129,22 +129,144 @@ test('a dropped Claude submission can be retrieved, but a late retry cannot over
   assert.match(b('prompt', 'BRG 收取').context, /correction.*new answer/);
 });
 
-test('automatic exchanges stop at six relays even if both models keep answering', t => {
+for (const [starter, settings, each, summary] of [
+  ['codex', '', 4, 'codex'],
+  ['claude', '', 4, 'claude'],
+  ['claude', '各2次', 2, 'claude'],
+  ['codex', '对方总结', 4, 'claude'],
+  ['codex', '各2次 由Claude总结', 2, 'claude'],
+  ['claude', '各一次 Codex总结', 1, 'codex'],
+  ['codex', '各两次 Fable总结', 2, 'claude'],
+]) {
+  test(starter + ' starts ' + (settings || 'with defaults') + ' and only ' + summary + ' summarizes', t => {
+    const { a, b, pair, calls, codex } = setup(t);
+    pair();
+    const sides = { codex: a, claude: b };
+    let speaker = sides[starter];
+    const initial = speaker('prompt', 'BRG 讨论 ' + settings + ' 验证假设', '0');
+    assert.match(initial.context, /验证假设/);
+    const used = new Map([[a, 0], [b, 0]]);
+    for (let i = 0; i < 2 * each; i++) {
+      used.set(speaker, used.get(speaker) + 1);
+      const last = i === 2 * each - 1;
+      const other = speaker === a ? b : a;
+      const next = last ? sides[summary] : other;
+      const wakes = calls.length;
+      speaker('finish', 'answer-' + i, String(i));
+      assert.equal(calls.length, wakes + Number(next === a));
+      if (next === a) assert.equal(calls.at(-1)[0], codex);
+      const notice = next === a ? calls.at(-1)[1] : b('poll').notice;
+      assert.ok(notice);
+      const msg = next('accept', '', String(i + 1), notice);
+      assert.equal(msg.active, !last);
+      if (!last) assert.ok(msg.context.includes('answer-' + i));
+      else {
+        assert.match(msg.context, /总结/);
+        assert.equal(next('accept', '', 'replay', notice).context, undefined);
+      }
+      speaker = next;
+    }
+    assert.deepEqual([...used.values()], [each, each]);
+    const wakes = calls.length;
+    speaker('finish', 'summary must not start another turn', String(2 * each));
+    assert.equal(calls.length, wakes);
+    for (const side of [a, b]) {
+      assert.equal(side('prompt', 'BRG 收取').context, undefined);
+      assert.equal(side('prompt', 'private').context, undefined);
+    }
+  });
+}
+
+test('a correction and a pause preserve counts and the original summarizer, a fresh discussion resets both', t => {
+  const { a, b, pair } = setup(t);
+  pair();
+  a('prompt', 'BRG 讨论 各一次 原话题', 'a1');
+  a('finish', '观点一', 'a1');
+  b('prompt', 'BRG 收取', 'b1');
+  b('prompt', '先看数据', 'b2');
+  b('finish', '过时答复', 'b1');
+  const status = a('prompt', 'BRG 状态', 'status').info;
+  assert.match(status, /Codex\s*1\s*\/\s*1/i);
+  assert.match(status, /Claude(?: Code)?\s*0\s*\/\s*1/i);
+  assert.match(status, /总结/);
+  a('prompt', 'BRG 暂停', 'pause');
+  b('finish', '暂停后的迟到答复', 'b2');
+  assert.equal(b('prompt', 'BRG 继续 补充', 'b3').active, true);
+  b('finish', '观点二', 'b3');
+  const final = a('prompt', 'BRG 收取', 'a2');
+  assert.equal(final.active, false);
+  assert.match(final.context, /总结/);
+  b('prompt', 'BRG 讨论 新话题', 'b4');
+  const fresh = b('prompt', 'BRG 状态').info;
+  assert.match(fresh, /Codex\s*0\s*\/\s*4/i);
+  assert.match(fresh, /Claude(?: Code)?\s*0\s*\/\s*4/i);
+  assert.match(fresh, /Claude(?: Code)?\s*总结|总结.{0,5}Claude/i);
+});
+
+test('a dropped Claude self-summary can be retried once without another debate turn', t => {
   const { a, b, pair, calls } = setup(t);
   pair();
-  a('prompt', 'BRG 讨论 x', '0');
-  let sender = a, receiver = b;
-  for (let i = 0; i < 6; i++) {
-    sender('finish', 'answer-' + i, String(i));
-    const msg = receiver('prompt', 'BRG 收取', String(i + 1));
-    assert.ok(msg.context.includes('answer-' + i));
-    assert.equal(msg.active, i < 5);
-    [sender, receiver] = [receiver, sender];
+  a('prompt', 'BRG 讨论 各一次 由Claude总结 问题');
+  a('finish', '甲');
+  b('prompt', 'BRG 收取', 'debate');
+  b('finish', '乙', 'debate');
+  const id = b('poll').notice;
+  assert.ok(id);
+  assert.equal(b('accept', '', 'first', id).active, false);
+  b('retry', '', 'first');
+  assert.equal(b('poll').notice, id);
+  const retried = b('accept', '', 'second', id);
+  assert.equal(retried.active, false);
+  assert.match(retried.context, /总结/);
+  b('delivered', '', 'second');
+  b('retry', '', 'second');
+  assert.equal(b('poll').notice, undefined);
+  assert.equal(calls.length, 0);
+});
+
+test('an interjection after the last turn is routed without granting either side extra turns', t => {
+  const { a, b, pair, calls } = setup(t);
+  pair();
+  a('prompt', 'BRG 讨论 话题，双方各发言一次，最后由你做总结。');
+  a('finish', '甲');
+  const old = b('poll').notice;
+  const edit = a('prompt', '补充条件', 'edit');
+  assert.equal(edit.routed, true);
+  assert.equal(edit.context, undefined);
+  a('finish', '额外发言', 'edit');
+  assert.equal(b('accept', '', 'stale', old).context, undefined);
+  const next = b('prompt', 'BRG 收取', 'b');
+  assert.match(next.context, /甲.*补充条件/);
+  b('finish', '乙', 'b');
+  const firstSummary = calls.at(-1)[1];
+  assert.equal(b('prompt', '总结时考虑成本', 'edit2').routed, true);
+  assert.equal(a('accept', '', 'stale', firstSummary).context, undefined);
+  const last = a('accept', '', 'summary', calls.at(-1)[1]);
+  assert.equal(last.active, false);
+  assert.match(last.context, /乙.*总结时考虑成本/);
+  assert.match(b('prompt', 'BRG 状态').info, /Codex 1\/1.*Claude Code 1\/1.*Codex 总结/);
+});
+
+test('only a new discussion sets options, and duplicate or missing options do not create turns', t => {
+  const { a, b, pair } = setup(t);
+  pair();
+  for (const arg of ['各1次 各2次 问题', 'Claude总结 Codex总结 话题', '各2次 由Fable总结', '各-1次 问题']) {
+    assert.equal(a('prompt', 'BRG 讨论 ' + arg).context, undefined);
   }
-  sender('finish', 'do not forward', '6');
-  assert.equal(calls.length, 3);
-  assert.equal(receiver('poll').notice, undefined);
-  assert.equal(sender('prompt', 'private').context, undefined);
+  assert.match(a('prompt', 'BRG 讨论 各十二次 话题').info, /0\/12/);
+  b('prompt', '各5次，Fable总结');
+  assert.match(a('prompt', 'BRG 状态').info, /0\/12.*Codex 总结/);
+});
+
+test('zero turns is an invalid setting and never silently starts the default discussion', t => {
+  const { a, b, pair } = setup(t);
+  pair();
+  const result = a('prompt', 'BRG 讨论 各0次 话题');
+  assert.ok(result.info);
+  assert.equal(result.context, undefined);
+  assert.equal(result.active, false);
+  a('finish', '不可转发');
+  assert.equal(b('poll').notice, undefined);
 });
 
 test('queue errors leave a recoverable envelope and no body in the notification', t => {
