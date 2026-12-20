@@ -287,10 +287,14 @@ test('real CLI processes share state and only an opaque pointer reaches a fake q
   const cli = fileURLToPath(new URL('../bin/discuss.mjs', import.meta.url));
   const source = randomUUID(), target = randomUUID();
   writeFileSync(join(dir, 'queue'), "require('node:fs').writeFileSync('args.json', JSON.stringify(process.argv.slice(2)))");
-  function run(side, payload) {
+  function run(side, payload, profile = dir) {
+    // Windows desktop packages can see different AppData stores for the same user.
+    const appData = join(dir, 'LocalCache', side);
     const r = spawnSync(process.execPath, [cli, side], {
       cwd: dir, input: JSON.stringify(payload), encoding: 'utf8', timeout: 15000,
-      env: { ...process.env, LOCALAPPDATA: dir, XDG_STATE_HOME: dir, AGENT_BRIDGE_CODEX_BIN: process.execPath },
+      env: { ...process.env, USERPROFILE: profile, HOME: profile, LOCALAPPDATA: appData,
+        XDG_STATE_HOME: process.platform === 'win32' ? appData : join(profile, 'xdg'),
+        AGENT_BRIDGE_CODEX_BIN: process.execPath },
     });
     assert.equal(r.status, 0, r.stderr);
     return JSON.parse(r.stdout);
@@ -298,7 +302,12 @@ test('real CLI processes share state and only an opaque pointer reaches a fake q
   const codex = prompt => run('codex', { hook_event_name: 'UserPromptSubmit', prompt, session_id: source, turn_id: randomUUID() });
   const claude = (event, text) => run('claude', { session: target, turn: 'chat', event, text });
   const code = codex('BRG 配对').reason.match(/\d{8}/)[0];
+  const other = run('claude', { session: target, turn: 'other', event: 'prompt', text: 'BRG 加入 ' + code },
+    join(dir, 'other-user'));
+  assert.equal(other.paired, false);
   assert.equal(claude('prompt', 'BRG 加入 ' + code).paired, true);
+  const state = process.platform === 'win32' ? join(dir, '.local', 'state') : join(dir, 'xdg');
+  assert.ok(existsSync(join(state, 'agent-bridge', 'discussion', 'rooms.sqlite')));
   assert.equal(claude('prompt', 'BRG 讨论 你好').active, true);
   assert.equal(claude('finish', 'private "quotes" $()').info, undefined);
   const args = JSON.parse(readFileSync(join(dir, 'args.json'), 'utf8'));

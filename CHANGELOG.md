@@ -1,3 +1,8 @@
+# 2.2.2 (2026-12-21)
+
+- Share the discussion ledger across packaged Windows apps using the same user profile. Update both clients and pair again. Pending text from older app-private stores is not imported.
+- Exercise different AppData directories and separate user profiles in the CLI pairing regression test.
+
 # 2.2.1 (2026-12-21)
 
 - Set the number of turns per assistant and choose a summarizer for each desktop discussion. By default each side speaks four times and the initiating chat writes one separate summary.

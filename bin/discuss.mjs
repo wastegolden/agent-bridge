@@ -8,8 +8,10 @@ import { codexHook } from '../src/discussion/codex.mjs';
 import { dispatch } from '../src/discussion/room.mjs';
 
 const local = process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local');
-const base = process.platform === 'win32' ? local :
-  process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state');
+// Packaged Windows apps may redirect the same LOCALAPPDATA path to different
+// private stores. Keep the ledger under the shared OS profile, never a project.
+const base = (process.platform !== 'win32' && process.env.XDG_STATE_HOME) ||
+  join(homedir(), '.local', 'state');
 const file = join(base, 'agent-bridge', 'discussion', 'rooms.sqlite');
 
 function codexBinary() {
