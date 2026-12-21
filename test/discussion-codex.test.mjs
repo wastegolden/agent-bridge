@@ -30,7 +30,7 @@ test('Codex ignores subagent and incomplete events, and leaves ordinary chat alo
     { agent_id: 'child' }, { agent_type: 'explorer' }, { session_id: null }, { turn_id: '' },
     { hook_event_name: 'SubagentStop' }, { prompt: null }, { prompt: '普通消息' },
   ]) assert.deepEqual(codexHook({ ...prompt, ...overrides }, dispatch), {});
-  assert.deepEqual(seen, [{ session, turn, event: 'prompt', text: '普通消息' }]);
+  assert.deepEqual(seen, Array.from({ length: 2 }, () => ({ session, turn, event: 'prompt', text: '' })));
 });
 
 test('Codex handles controls locally and accepts a pending marker only once', () => {
@@ -60,10 +60,36 @@ test('Codex does not swallow normal user input if a relay is paused', () => {
   }
 });
 
-test('Codex does not start a local answer for an interjection routed to the other window', () => {
-  const info = '补充已转交';
-  const out = codexHook({ ...prompt, prompt: '补充条件' }, () => ({ info, routed: true }));
-  assert.deepEqual(out, { decision: 'block', reason: info, systemMessage: info });
+test('local questions and screenshots never acquire a turn or get blocked, even by an older store', () => {
+  for (const message of [
+    { prompt: 'brg怎么回事,之前不是还能用吗?' },
+    { prompt: 'BRG 状态 为什么坏了' },
+    { prompt: '先修一下插话机制，修完再做别的' },
+    { prompt: 'C:\\Temp\\codex-clipboard-a.png' },
+    { prompt: 'BRG 插话 C:/Temp/codex-clipboard-a.png' },
+    { prompt: 'BRG 讨论 图片', images: ['a.png'] },
+    ...['image', 'input_image', 'image_url', 'local_image', 'document', 'file', 'input_file']
+      .map(type => ({ prompt: 'BRG 插话 附件描述', content: [{ type }] })),
+    { prompt: '', attachments: ['a.png'] },
+    { prompt: 'BRG_NOTICE_' + id, files: ['image'] },
+  ]) {
+    for (const result of [{ info: 'routed', routed: true }, { context: 'guidance' }]) {
+      const seen = [];
+      const out = codexHook({ ...prompt, ...message }, req => { seen.push(req); return result; });
+      assert.deepEqual(out, {});
+      assert.deepEqual(seen, [{ session, turn, event: 'prompt', text: '' }]);
+    }
+  }
+});
+
+test('shared notes are consumed as controls, without a local discussion turn', () => {
+  for (const input of ['BRG 插话 先看成本', 'BRG 补充 新的约束']) {
+    const result = codexHook({ ...prompt, prompt: input }, req => {
+      assert.equal(req.text, input);
+      return { active: true, info: '已追加' };
+    });
+    assert.deepEqual(result, { decision: 'block', reason: '已追加', systemMessage: '已追加' });
+  }
 });
 
 test('Codex forwards only final answers and never requests a continuation', () => {

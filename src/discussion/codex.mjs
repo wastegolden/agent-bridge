@@ -1,4 +1,4 @@
-import { COMMAND } from './room.mjs';
+import { ATTACHMENT, COMMAND } from './room.mjs';
 
 // Codex runs these hooks synchronously. Subagents can share the parent session ID.
 const NOTICE = /^BRG_NOTICE_([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/i;
@@ -13,18 +13,29 @@ export function codexHook(input, dispatch) {
   if (input?.agent_id || input?.agent_type || !session || !turn) return {};
 
   const prompt = typeof input.prompt === 'string' ? input.prompt.trim() : '';
-  const marker = NOTICE.exec(prompt);
-  const control = COMMAND.test(prompt);
+  // A text-only relay must never claim a local message or an attachment,
+  // including when the UI submits an image as a bare clipboard path.
+  const attachment = [input.images, input.image_paths, input.imagePaths, input.attachments, input.files]
+    .some(items => items?.length) || (Array.isArray(input.content) && input.content.some(b =>
+      ['image', 'input_image', 'image_url', 'local_image', 'file', 'input_file', 'document'].includes(b?.type)))
+    || ATTACHMENT.test(prompt);
+  const marker = !attachment && NOTICE.exec(prompt);
+  const control = !attachment && COMMAND.test(prompt);
   try {
-    if (name === 'UserPromptSubmit' && prompt) {
+    if (name === 'UserPromptSubmit') {
+      if (!marker && !control) {
+        // Empty signal also retires a claim if the host reuses its turn id.
+        // Never send the local text to the store or honor a stale route.
+        const result = dispatch({ session, turn, event: 'prompt', text: '' });
+        return result.info && !result.context && !result.routed ? { systemMessage: result.info } : {};
+      }
       // A wake-up is just an opaque reference. Only dispatch can authenticate
       // the destination, check freshness and consume the local pending item.
-      const { info, context, routed } = marker
+      const { info, context } = marker
         ? dispatch({ session, turn, event: 'accept', id: marker[1] })
         : dispatch({ session, turn, event: 'prompt', text: input.prompt });
       if (!context) {
-        if (marker || control || routed) return block(info || 'BRG 已忽略失效的讨论通知或命令。');
-        return info ? { systemMessage: info } : {};
+        return block(info || 'BRG 已忽略失效的讨论通知或命令。');
       }
       return {
         ...(info ? { systemMessage: info } : {}),

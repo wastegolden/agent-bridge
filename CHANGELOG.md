@@ -1,3 +1,10 @@
+# 2.2.3 (2026-12-22)
+
+- Keep ordinary messages, screenshots and local replies in the current chat. Pause the discussion without using a speaking turn, including when that chat has exhausted its turn budget.
+- Share notes explicitly with `BRG 插话` or `BRG 补充`. Resume with `BRG 继续` and optionally add a note while preserving the next speaker, remaining turns and summarizer.
+- Keep desktop pairings until `BRG 断开`. Single-use pairing codes expire in five minutes. Ten idle minutes only pause the discussion.
+- Preserve valid 2.2.2 pairings in the shared store during upgrade. Clear old discussion state and pending text to prevent accidental delivery.
+
 # 2.2.2 (2026-12-21)
 
 - Share the discussion ledger across packaged Windows apps using the same user profile. Update both clients and pair again. Pending text from older app-private stores is not imported.

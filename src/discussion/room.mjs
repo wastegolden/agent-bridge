@@ -8,7 +8,8 @@ import { dirname } from 'node:path';
 const MINUTE = 60_000;
 const UUID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 const KEY = /^[\w:.-]{1,128}$/;
-export const COMMAND = /^BRG\s+(配对|加入|讨论|暂停|继续|断开|状态|收取)(?:\s+([\s\S]*))?$/i;
+export const COMMAND = /^BRG\s+((?:配对|暂停|断开|状态|收取)(?=$)|加入(?=\s+\d{8}$|$)|讨论|继续|插话|补充)(?:\s+([\s\S]*))?$/i;
+export const ATTACHMENT = /codex-clipboard-[\w-]+\.|<image(?:\s|>)|Image attachment:\s*true/i;
 const OFF = { paired: false, active: false };
 const names = { codex: 'Codex', claude: 'Claude Code' };
 const peer = side => side === 'codex' ? 'claude' : 'codex';
@@ -82,17 +83,52 @@ function guidance(data, plan, side, last = false) {
   ].filter(Boolean).join('\n');
 }
 
+// Preserve only the next discussion input. Never park a physical turn id,
+// a local user message or a queue token that a late callback could reuse.
 function pause(state) {
+  // The Desktop host may still accept or drop a submitted summary. Park it
+  // only on a confirmed drop, otherwise it could run twice after a resume.
+  if (state.delivery?.envelope.summary) {
+    state.delivery.pauseOnRetry = true;
+    return;
+  }
+  if (state.active && !state.plan?.done) {
+    if (state.pending) {
+      const { to, data, summary } = state.pending;
+      state.held = { to, data, summary };
+    } else if (state.turn?.data) {
+      state.held = { to: state.turn.side, data: state.turn.data, summary: false };
+    }
+  }
   state.active = false;
   delete state.turn;
   delete state.pending;
   delete state.delivery;
 }
 
+function withSupplement(data, note) {
+  return note ? { ...data, supplement: [data.supplement, note].filter(Boolean).join('\n') } : data;
+}
+
+// Claim only an actual discussion turn. The input is retained through a
+// pause/retry, but just the current contribution and fresh notes go forward.
+function claim(state, envelope, side, turn, automatic) {
+  const { summary, data } = envelope;
+  delete state.pending;
+  delete state.held;
+  if (summary) {
+    state.plan.done = true;
+    pause(state);
+  } else state.turn = { side, id: turn, data };
+  if (side === 'claude' && automatic) state.delivery = { turn, envelope };
+  return { context: guidance(data, state.plan, side, summary),
+    ...(summary ? { info: 'BRG 讨论结束，由 ' + names[side] + ' 总结。' } : {}) };
+}
+
 function step(room, state, input, side, now) {
   const { event, turn, id } = input;
   const text = typeof input.text === 'string' ? input.text.trim() : '';
-  const [, cmd, arg] = event === 'prompt' && text.match(COMMAND) || [];
+  const [, cmd, arg] = event === 'prompt' && !ATTACHMENT.test(text) && text.match(COMMAND) || [];
   const info = message => ({ info: message });
   const validTurn = typeof turn === 'string' && KEY.test(turn);
   const mine = state.turn?.side === side && turn === state.turn.id;
@@ -100,30 +136,35 @@ function step(room, state, input, side, now) {
 
   if (cmd === '状态') {
     if (!room.claude) return info('BRG 等待 Claude 加入，配对码 ' + room.code + '。');
-    const mode = !state.active ? state.plan?.done ? '已结束' : '暂停' : pending ? '有待收消息，可输入 BRG 收取'
+    const mode = !state.active ? state.plan?.done ? '已结束' : state.held ? '暂停 · 待 ' + names[state.held.to] + (state.held.summary ? ' 总结' : ' 发言') : '暂停'
+      : pending ? '有待收消息，可输入 BRG 收取'
       : state.pending ? '等待对面收取' : state.turn ? names[state.turn.side] + ' 正在回答' : '等待发言';
     return info('BRG 已配对 · ' + mode + (state.plan ? ' · ' + progress(state.plan) : ''));
   }
   if (cmd === '暂停') {
     pause(state);
-    return info('BRG 已暂停，未送出的消息已取消。输入 BRG 继续 可沿用本轮进度和总结人。');
+    return info('BRG 已暂停。输入 BRG 继续 可从原位恢复。');
   }
   if (!room.claude || cmd === '配对' || cmd === '加入') {
     return cmd ? info(room.claude ? 'BRG 当前已配对。请先断开再换窗口。' : '请先在 Claude 输入 BRG 加入 ' + room.code) : {};
   }
   if (event === 'interrupt') {
-    if (mine || !turn || state.delivery?.turn === turn) pause(state);
+    if (mine || !turn || (side === 'claude' && state.delivery?.turn === turn)) pause(state);
     return {};
   }
-  // A Mod can lose the race to an intervening prompt, or the host can
-  // decline its submission. Restore only that claim, never a superseded one.
   if (event === 'retry' || event === 'delivered') {
     if (side === 'claude' && validTurn && state.delivery?.turn === turn) {
       if (event === 'retry') {
         state.pending = state.delivery.envelope;
+        state.pending.data = withSupplement(state.pending.data, state.note);
+        delete state.note;
         state.plan.done = false;
         state.active = true;
         delete state.turn;
+        if (state.delivery.pauseOnRetry) {
+          delete state.delivery;
+          pause(state);
+        }
       }
       delete state.delivery;
     }
@@ -135,69 +176,87 @@ function step(room, state, input, side, now) {
       pause(state);
       return info('BRG 已暂停。未转发空回复或超过 6000 字符的回复。');
     }
-    const { human } = state.turn;
+    const { data } = state.turn;
+    // A supplement can arrive after the speaker was prompted. In that case
+    // attach it to the next envelope, including a pending final summary.
+    const human = data.from ? data.supplement : data.human;
+    const next = withSupplement({ from: names[side], human, reply: text },
+      [!data.from && data.supplement, state.note].filter(Boolean).join('\n'));
+    delete state.note;
     delete state.turn;
     delete state.delivery;
     state.plan.used[side]++;
     state.until = now + 10 * MINUTE;
-    return enqueue(state, peer(side), { from: names[side], human, reply: text });
+    return enqueue(state, peer(side), next);
   }
   if (event === 'poll') return pending ? { notice: pending.id } : {};
   if (event === 'accept' || cmd === '收取') {
     if (!validTurn || !pending || (event === 'accept' && pending.id !== id)) return info('BRG 消息已失效或已被收取。');
-    delete state.pending;
-    if (pending.summary) {
-      state.plan.done = true;
-      pause(state);
-    } else state.turn = { side, id: turn };
-    if (side === 'claude' && event === 'accept') state.delivery = { turn, envelope: pending };
-    return { context: guidance(pending.data, state.plan, side, pending.summary),
-      ...(pending.summary ? info('BRG 讨论结束，由 ' + names[side] + ' 总结。') : {}) };
+    return claim(state, pending, side, turn, event === 'accept');
   }
-  if (event !== 'prompt' || !validTurn) return {};
-  if (cmd === '讨论' && !arg) return info('请在 BRG 讨论 后写上话题。');
-  const start = cmd === '讨论' || cmd === '继续';
-  if (!start && !state.active) return {};
-  if (!cmd && (!text || /^(?:\/|BRG(?:\s|_)|<)/i.test(text))) {
-    // Do not turn slash commands, plugin notifications or malformed controls into chat.
+  if (event !== 'prompt') return {};
+  if (!cmd) {
+    // A human may be steering a running turn with the same id, asking for
+    // unrelated work, or attaching a screenshot. Release the local chat
+    // without binding that answer to the room, even on an exhausted side.
+    if (!state.active && !state.delivery?.envelope.summary) return {};
     pause(state);
-    return info('BRG 已暂停，未转发此输入。');
+    return info('本条只在本窗口处理。BRG 已暂停，发 BRG 继续 恢复，发 BRG 插话 内容 可共享补充。');
   }
-  let human = start ? arg || '请从上次暂停的地方继续讨论。' : text;
-  if (human.length > 3000) {
-    pause(state);
-    return info('BRG 已暂停，未转发超过 3000 字符的发言。');
-  }
-  const fresh = cmd === '讨论' || !state.plan || state.plan.done;
-  if (fresh) {
-    const result = parsePlan(human, side);
+  if (!validTurn) return {};
+  if (arg?.length > 3000) return info('BRG 未发送。请将内容缩短到 3000 字符以内。');
+
+  if (cmd === '讨论') {
+    if (!arg) return info('请在 BRG 讨论 后写上话题。');
+    const result = parsePlan(arg, side);
     if (result.error) return info(result.error);
+    pause(state);
+    delete state.held;
+    delete state.note;
+    delete state.delivery;
     state.plan = result.plan;
-    human = result.topic;
+    state.active = true;
+    state.until = now + 10 * MINUTE;
+    const data = { human: result.topic };
+    state.turn = { side, id: turn, data };
+    return { context: guidance(data, state.plan, side),
+      info: 'BRG 讨论中 · ' + progress(state.plan) + '。BRG 插话 内容 可共享补充，普通输入暂停讨论。' };
   }
-  // Only completed model contributions spend a turn. A correction supersedes
-  // unfinished work, without changing the original plan or granting extra turns.
-  const { plan } = state;
-  const speaker = nextSpeaker(plan, side);
-  const target = speaker ?? plan.summary;
-  const prior = !fresh && state.pending?.to === target ? state.pending.data : null;
-  const data = prior ? { ...prior, supplement: human } : { human };
-  pause(state);
+  if (!state.plan || state.plan.done || !(state.active || state.held)) {
+    return info('BRG 没有可继续的讨论。请发 BRG 讨论 话题。');
+  }
+  if (cmd === '插话' || cmd === '补充') {
+    if (!arg) return info('请在 BRG 插话 后写上补充内容。');
+    // A 2.2.2 Claude mod does not recognize these new controls. It drops
+    // routed prompts and clears its live local turn, so park that turn first.
+    const legacy = side === 'claude' && !input.nativeInterjections;
+    if (legacy && state.turn?.side === side) pause(state);
+    const envelope = state.pending ?? state.held;
+    const note = [state.note, arg].filter(Boolean).join('\n');
+    const prior = envelope?.data ?? state.turn?.data;
+    if (withSupplement(prior, note).supplement.length > 3000) {
+      return { routed: legacy, info: 'BRG 未追加。待处理补充合计不能超过 3000 字符。' };
+    }
+    if (envelope) {
+      envelope.data = withSupplement(envelope.data, note);
+      delete state.note;
+    } else state.note = note;
+    if (state.active) state.until = now + 10 * MINUTE;
+    return { routed: legacy, info: 'BRG 已追加补充，不占发言次数。' + (state.active ? '' : '发 BRG 继续 恢复。') };
+  }
+  if (cmd !== '继续') return {};
+  if (state.active) return info('BRG 正在讨论。要共享补充，请发 BRG 插话 内容。');
+  const { to, summary } = state.held;
+  const data = withSupplement(state.held.data, [state.note, arg].filter(Boolean).join('\n'));
+  if (data.supplement?.length > 3000) return info('BRG 未恢复。待处理补充合计不能超过 3000 字符。');
+  delete state.held;
+  delete state.note;
   state.active = true;
   state.until = now + 10 * MINUTE;
-  if (target !== side) {
-    // This side has exhausted its allowance. Route the user's interjection
-    // to the next speaker (or summarizer) without starting a local model turn.
-    return { ...enqueue(state, target, data), routed: true, info: 'BRG 已将补充交给 ' + names[target] + '。' };
+  if (to !== side) {
+    return { ...enqueue(state, to, data), info: 'BRG 已恢复，等待 ' + names[to] + (summary ? ' 总结。' : ' 发言。') };
   }
-  if (!speaker) {
-    plan.done = true;
-    pause(state);
-    return { context: guidance(data, plan, side, true), info: 'BRG 讨论结束，由 ' + names[side] + ' 总结。' };
-  }
-  state.turn = { side, id: turn, human };
-  return { context: guidance(data, plan, side), ...(start
-    ? info('BRG 讨论中 · ' + progress(plan) + '。新发言和答复会在两边共享，输入 BRG 暂停 可停止。') : {}) };
+  return claim(state, { to, summary, data }, side, turn, false);
 }
 
 // Synchronous BEGIN IMMEDIATE serializes hooks from separate app processes.
@@ -207,7 +266,7 @@ export function dispatch(file, side, input, { now = Date.now(), wake } = {}) {
   if (!Object.hasOwn(names, side) || typeof session !== 'string' ||
       !(side === 'codex' ? UUID : KEY).test(session)) return OFF;
   const [, cmd, arg] = event === 'prompt' && typeof input.text === 'string' &&
-    input.text.trim().match(COMMAND) || [];
+    !ATTACHMENT.test(input.text) && input.text.trim().match(COMMAND) || [];
   const pairing = cmd === '配对' && side === 'codex';
   const offline = { ...OFF, ...(cmd ? { info: 'BRG 尚未配对。先在 Codex 输入 BRG 配对，再在 Claude 输入 BRG 加入 和八位配对码。' } : {}) };
   if (!pairing && !existsSync(file)) return offline;
@@ -217,7 +276,14 @@ export function dispatch(file, side, input, { now = Date.now(), wake } = {}) {
   try {
     db.exec('PRAGMA secure_delete=ON; BEGIN IMMEDIATE');
     db.exec('CREATE TABLE IF NOT EXISTS rooms (codex TEXT PRIMARY KEY, claude TEXT UNIQUE, code TEXT UNIQUE, expires INTEGER, state TEXT)');
-    db.prepare('DELETE FROM rooms WHERE expires<=?').run(now);
+    // A deadline applies to the five-minute invitation only. Upgrade live
+    // legacy pairs in place without reviving expired links or private text.
+    db.prepare('DELETE FROM rooms WHERE expires IS NOT NULL AND expires<=?').run(now);
+    // A legacy pending message might be an automatically routed local
+    // question. Do not replay it. Keep only a finished plan's counters.
+    db.exec(`UPDATE rooms SET expires=NULL, state=CASE
+      WHEN json_extract(state,'$.plan.done')=1 THEN json_object('active',json('false'),'plan',json_extract(state,'$.plan'))
+      ELSE '{"active":false}' END WHERE claude IS NOT NULL AND expires IS NOT NULL`);
     room = db.prepare('SELECT * FROM rooms WHERE ' + side + '=?').get(session);
     if (cmd === '断开') {
       if (room) db.prepare('DELETE FROM rooms WHERE codex=?').run(room.codex);
@@ -228,15 +294,15 @@ export function dispatch(file, side, input, { now = Date.now(), wake } = {}) {
         .run(session, code, now + 5 * MINUTE, JSON.stringify({ active: false }));
       result = { ...OFF, info: '在目标 Claude Code 窗口输入 BRG 加入 ' + code + '。配对码五分钟内有效，限用一次。' };
     } else if (!room && side === 'claude' && cmd === '加入') {
-      const ok = /^\d{8}$/.test(arg || '') && db.prepare('UPDATE rooms SET claude=?, code=NULL, expires=? WHERE code=? AND claude IS NULL')
-        .run(session, now + 60 * MINUTE, arg).changes;
-      result = ok ? { paired: true, active: false, info: 'BRG 已配对一小时。在任一窗口输入 BRG 讨论 和话题。' }
+      const ok = /^\d{8}$/.test(arg || '') && db.prepare('UPDATE rooms SET claude=?, code=NULL, expires=NULL WHERE code=? AND claude IS NULL')
+        .run(session, arg).changes;
+      result = ok ? { paired: true, active: false, info: 'BRG 已配对，直到主动断开。在任一窗口输入 BRG 讨论 和话题。' }
         : { ...OFF, info: 'BRG 配对码无效、过期或已被使用。' };
     } else if (room) {
       const state = JSON.parse(room.state);
       // Old installations counted total relays without a per-speaker plan.
       // Keep their pairing, but never guess who should speak on an upgrade.
-      if (!state.plan || state.until <= now) pause(state);
+      if (!state.plan || state.until <= now || (state.turn && !state.turn.data)) pause(state);
       delete state.left;
       const output = step(room, state, input, side, now);
       const saved = JSON.stringify(state);

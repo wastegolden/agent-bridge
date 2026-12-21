@@ -1,11 +1,29 @@
 // Claude Code Desktop mod. Only the paired Desktop conversation polls.
 // Arguments never carry prompt text. The Node helper receives JSON on stdin.
-const command = /^BRG\s+(配对|加入|讨论|暂停|继续|断开|状态|收取)(?:\s+[\s\S]*)?$/i
+const command = /^BRG\s+((?:配对|暂停|断开|状态|收取)(?=$)|加入(?=\s+\d{8}$|$)|讨论|继续|插话|补充)(?:\s+([\s\S]*))?$/i
 const unavailable = 'BRG 讨论暂时不可用，请检查插件的 Node.js 路径后发送 BRG 状态。'
+
+function controlName(e) {
+  const text = typeof e.text === 'string' ? e.text.trim() : ''
+  const match = command.exec(text)
+  if (!match) return
+  // The peer only gets text. Keep the entire input local if a screenshot
+  // accompanies a command, including hosts that flatten it to a file path.
+  if ([e.images, e.imagePaths, e.image_paths, e.files, e.attachments].some(items => items?.length)
+      || (Array.isArray(e.content) && e.content.some(block => ['image', 'input_image', 'image_url', 'local_image', 'file', 'input_file', 'document'].includes(block?.type)))
+      || /codex-clipboard-[\w-]+\.|<image(?:\s|>)|Image attachment:\s*true/i.test(text)) return
+  return match[1]
+}
+
+function unbind(s) {
+  s.pending = s.running = null
+  s.generation++
+}
 
 function reset(s) {
   s.timer?.cancel()
-  s.timer = s.session = s.pending = s.running = null
+  s.timer = s.session = null
+  unbind(s)
   s.paired = false
   s.revision++
 }
@@ -24,7 +42,7 @@ async function call($, s, request) {
 }
 
 async function poll($, s) {
-  if (!s.paired || s.busy || s.polling || s.pending || s.running) return
+  if (!s.paired || s.busy || s.polling || s.submitting || s.pending || s.running) return
   s.polling = true
   const { revision, session } = s
   try {
@@ -85,7 +103,7 @@ async function restore($, s) {
 }
 
 export function register(on, options) {
-  const s = { node: options?.node_path || 'node', revision: 0 }
+  const s = { node: options?.node_path || 'node', revision: 0, generation: 0, submitting: 0 }
 
   on('session.start', async ($, e, next) => {
     if ((await $.session.surfaces()).includes('desktop')) await restore($, s)
@@ -104,41 +122,69 @@ export function register(on, options) {
     return next(e)
   })
   on('session.stop', async ($, e, next) => {
-    if (s.paired && e.source === 'user' && s.session === await $.session.id()) {
+    if (s.paired && e.source === 'user') {
       s.revision++
-      s.running = s.pending = null
-      await call($, s, { event: 'interrupt' })
+      unbind(s)
+      try {
+        if (s.session === await $.session.id()) await call($, s, { event: 'interrupt' })
+      } catch {
+        reset(s)
+        $.ui.toast(unavailable)
+      }
     }
     return next(e)
   })
 
   on('prompt.submit', async ($, e, next) => {
     // Desktop uses SDK prompts. Exclude bare -p runs and machine notifications.
-    if (!['composer', 'sdk', 'bridge'].includes(e.origin.kind) || e.isMeta || e.command) return next(e)
-    const control = command.test(e.text.trim())
+    if (!['composer', 'sdk', 'bridge'].includes(e.origin?.kind) || e.isMeta || e.command) return next(e)
+    const control = controlName(e)
     if (!s.paired && !control) return next(e)
-    if (!(await $.session.surfaces()).includes('desktop')) return next(e)
-    const session = await $.session.id()
-    if (s.session !== session) {
-      reset(s)
-      if (!control) return next(e)
-      s.session = session
-    }
+    // Retire a matching turn before yielding to the host. A simultaneous
+    // turn.complete must never forward an answer to an ordinary user prompt.
+    if (!control) unbind(s)
     s.revision++
+    s.submitting++
     const turn = crypto.randomUUID()
-    let reply
+    let reply, session, generation = s.generation
     try {
-      reply = await call($, s, { event: 'prompt', turn, text: e.text })
+      if (!(await $.session.surfaces()).includes('desktop')) return next(e)
+      session = await $.session.id()
+      if (control && generation !== s.generation) return { drop: 'BRG 讨论已被本地输入打断。' }
+      if (s.session !== session) {
+        reset(s)
+        if (!control) return next(e)
+        s.session = session
+        generation = s.generation
+      }
+      reply = await call($, s, { event: 'prompt', turn, text: control ? e.text : '', nativeInterjections: true })
     } catch {
       reset(s)
       if (control) return { drop: unavailable }
       $.ui.toast(unavailable)
       return next(e)
+    } finally {
+      s.submitting--
     }
-    if (!reply.active || reply.routed) s.pending = s.running = null
-    if ((control || reply.routed) && !reply.context && reply.info) return { drop: reply.info }
+    // Only explicit commands may be consumed or acquire discussion context.
+    // A legacy helper may still return routed or context for local input.
+    if (!control) {
+      if (reply.info && !reply.routed && !reply.context) $.ui.toast(reply.info)
+      return next(e)
+    }
+    if (reply.context && generation !== s.generation) {
+      // The helper may have claimed this turn after the local prompt
+      // already paused the room. Invalidate only the late claim.
+      try {
+        if (reply.active && s.session === session) await call($, s, { event: 'interrupt', turn })
+      } catch {
+        $.ui.toast(unavailable)
+      }
+      return { drop: 'BRG 讨论已被本地输入打断。' }
+    }
+    if (!reply.active) unbind(s)
+    if (!reply.context || !['讨论', '继续', '收取'].includes(control)) return { drop: reply.info || unavailable }
     if (reply.info) $.ui.toast(reply.info)
-    if (!reply.context) return next(e)
     // Submitting mid-turn queues a new prompt. Never attribute an old turn's
     // answer to the new prompt or a subagent's answer to the foreground.
     if (reply.active) s.pending = { turn, text: e.text }
@@ -153,7 +199,7 @@ export function register(on, options) {
   on('turn.start', ($, e, next) => {
     if (e.agentId === undefined && s.pending) {
       const p = s.pending
-      if (e.text === p.text || (p.marker && (e.text.includes(p.marker) || (!e.text && s.polling)))) {
+      if (e.text === p.text || (p.marker && (e.text?.includes(p.marker) || (!e.text && s.polling)))) {
         s.running = { turnId: e.turnId, turn: p.turn }
         s.pending = null
       }
@@ -164,11 +210,12 @@ export function register(on, options) {
   on('turn.complete', async ($, e, next) => {
     if (e.agentId !== undefined || !s.running || s.running.turnId !== e.turnId) return next(e)
     const { turn } = s.running
+    const { generation } = s
     s.running = null
     if (s.session !== await $.session.id()) reset(s)
-    else if (!s.pending) {
+    else if (generation === s.generation && !s.pending) {
       try {
-        const done = e.reason === 'answer' && !e.isAborted && e.answer.trim()
+        const done = e.reason === 'answer' && !e.isAborted && e.answer?.trim()
         const reply = await call($, s, done ? { event: 'finish', turn, text: e.answer }
           : { event: 'interrupt', turn })
         if (reply.info) $.ui.toast(reply.info)

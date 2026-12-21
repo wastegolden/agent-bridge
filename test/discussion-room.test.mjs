@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { testDir } from './helpers/test-root.mjs';
 import { dispatch } from '../src/discussion/room.mjs';
 
@@ -27,7 +28,7 @@ function setup(t) {
     assert.equal(b('prompt', 'BRG 加入 ' + code).paired, true);
     return code;
   }
-  return { a, b, c, codex, calls, options, invite, pair, file };
+  return { a, b, c, codex, claude, calls, options, invite, pair, file };
 }
 
 test('a single expiring invite pairs just two sessions, initially paused', t => {
@@ -42,7 +43,10 @@ test('a single expiring invite pairs just two sessions, initially paused', t => 
   assert.equal(a('prompt', 'local only').context, undefined);
   assert.equal(b('prompt', 'local only').context, undefined);
   assert.equal(a('prompt', 'BRG 状态').paired, true);
-  options.now += 3601_000;
+  options.now += 365 * 24 * 3600_000;
+  assert.equal(a('status').paired, true);
+  assert.equal(b('status').paired, true);
+  b('prompt', 'BRG 断开');
   assert.equal(a('status').paired, false);
   assert.equal(b('status').paired, false);
 });
@@ -69,42 +73,149 @@ test('two original sessions alternate, only the target can consume a notice once
   assert.equal(a('prompt', 'BRG 收取', 't3').context, undefined);
 });
 
-test('interjection on either side replaces stale work and queued notices', t => {
-  const { a, b, pair, calls } = setup(t);
-  pair();
-  b('prompt', 'BRG 讨论 旧话题');
-  a('prompt', '换个角度');
-  b('finish', 'late');
-  assert.equal(calls.length, 0);
-  a('finish', '新思路');
-  const stale = b('poll').notice;
-  b('prompt', '我插一句', 't2');
-  assert.equal(b('accept', '', 't3', stale).context, undefined);
-  b('finish', '按这个方向看', 't2');
-  assert.match(a('prompt', 'BRG 收取', 't2').context, /我插一句.*按这个方向看/);
-  a('prompt', '同侧插话', 't3');
-  a('finish', '过时', 't2');
-  assert.equal(b('poll').notice, undefined);
-  a('finish', '更新', 't3');
-  assert.match(b('prompt', 'BRG 收取', 't4').context, /同侧插话.*更新/);
+test('unexpired legacy pairs stay linked; expired links and five-minute invitations do not revive', t => {
+  for (const live of [true, false]) {
+    const { a, b, file, pair, options } = setup(t);
+    pair();
+    a('prompt', 'BRG 讨论 旧版误转发');
+    a('finish', '旧版答复');
+    const old = b('poll').notice;
+    assert.ok(old);
+    const db = new DatabaseSync(file);
+    db.prepare('UPDATE rooms SET expires=?').run(options.now + (live ? 10 : -10));
+    db.close();
+    assert.equal(b('status').paired, live);
+    assert.equal(b('poll').notice, undefined);
+    assert.equal(b('accept', '', 'u', old).context, undefined);
+    assert.equal(b('prompt', 'BRG 继续').context, undefined);
+    options.now += 24 * 3600_000;
+    assert.equal(a('status').paired, live);
+  }
 });
 
-test('pause, interruption, inactivity and disconnect discard outstanding work', t => {
+test('flattened attachments cannot become controls even with a legacy Claude adapter', t => {
+  const { a, b, pair } = setup(t);
+  pair();
+  a('prompt', 'BRG 讨论 主题');
+  const local = b('prompt', 'BRG 插话 C:/Temp/codex-clipboard-123.png');
+  assert.equal(local.active, false);
+  assert.equal(local.routed, undefined);
+  assert.doesNotMatch(a('prompt', 'BRG 继续').context, /clipboard/);
+});
+
+test('local questions and screen captures pause without leaking, advancing or changing the next speaker', t => {
+  const { a, b, pair, calls } = setup(t);
+  pair();
+  a('prompt', 'BRG 讨论 各3次 计划', 'a1');
+  a('finish', 'A1', 'a1');
+  b('prompt', 'BRG 收取', 'b1');
+  b('finish', 'B1', 'b1');
+  a('prompt', 'BRG 收取', 'a2');
+  a('finish', 'A2', 'a2');
+  const old = b('poll').notice;
+  for (const text of ['brg怎么回事', 'C:/Temp/codex-clipboard-user.png', '先把这个问题修掉', '']) {
+    const local = a('prompt', text, 'a3');
+    assert.equal(local.context, undefined);
+    assert.equal(local.routed, undefined);
+    assert.equal(local.active, false);
+    a('finish', 'local reply', 'a3');
+  }
+  assert.match(a('prompt', 'BRG 状态').info, /Codex 2\/3.*Claude Code 1\/3/);
+  assert.equal(b('poll').notice, undefined);
+  assert.equal(a('prompt', 'BRG 继续', 'a4').context, undefined);
+  assert.notEqual(b('poll').notice, old);
+  assert.equal(b('accept', '', 'stale', old).context, undefined);
+  const resume = b('prompt', 'BRG 收取', 'b2');
+  assert.match(resume.context, /A2/);
+  assert.doesNotMatch(resume.context, /brg怎么回事|clipboard|先把|local reply/);
+  b('finish', 'B2', 'b2');
+  assert.match(a('accept', '', 'a5', calls.at(-1)[1]).context, /B2/);
+  a('finish', 'A3', 'a5');
+  b('prompt', 'BRG 收取', 'b3');
+  b('finish', 'B3', 'b3');
+  assert.match(a('prompt', 'BRG 收取', 'sum').context, /3\/3.*3\/3.*\n.*总结/);
+  assert.equal(b('poll').notice, undefined);
+});
+
+test('same-id steering never carries the local answer, including the very first speaker', t => {
+  const { a, b, pair } = setup(t);
+  pair();
+  b('prompt', 'BRG 讨论 原题', 'bt');
+  assert.equal(b('prompt', '私人提问', 'bt').context, undefined);
+  b('finish', '本地答案', 'bt');
+  assert.equal(a('prompt', 'BRG 收取').context, undefined);
+  const resumed = b('prompt', 'BRG 继续', 'bt2');
+  assert.match(resumed.context, /原题/);
+  assert.doesNotMatch(resumed.context, /私人提问|本地答案/);
+  b('finish', 'B1', 'bt2');
+  const id = a('prompt', 'BRG 收取', 'at');
+  assert.match(id.context, /B1/);
+  a('prompt', '打断', 'at');
+  a('finish', '私下答复', 'at');
+  assert.equal(b('poll').notice, undefined);
+  assert.match(a('prompt', 'BRG 继续', 'at2').context, /B1/);
+  a('finish', 'A1', 'at2');
+  assert.match(b('prompt', 'BRG 收取').context, /A1/);
+});
+
+test('explicit interjections queue in order during a live turn, and never supersede the next notice', t => {
+  const { a, b, pair, calls, file, claude, options } = setup(t);
+  pair();
+  a('prompt', 'BRG 讨论 各2次 原题', 'a1');
+  a('prompt', 'BRG 插话 第一个', 'note');
+  a('finish', 'not an answer', 'note');
+  a('finish', 'A1', 'a1');
+  const notice = b('poll').notice;
+  a('prompt', 'BRG 补充 第二个', 'note2');
+  assert.equal(b('poll').notice, notice);
+  const m = b('accept', '', 'b1', notice);
+  assert.match(m.context, /A1.*第一个.*第二个/);
+  assert.doesNotMatch(m.context, /not an answer/);
+  const add = dispatch(file, 'claude', { session: claude, event: 'prompt', text: 'BRG 插话 第三个', turn: 'note3', nativeInterjections: true }, options);
+  assert.equal(add.active, true);
+  assert.equal(add.context, undefined);
+  b('finish', 'B1', 'b1');
+  assert.equal(calls.length, 1);
+  const r = a('accept', '', 'a2', calls[0][1]);
+  assert.match(r.context, /B1.*第三个/);
+  assert.match(r.context, /Codex 1\/2.*Claude Code 1\/2/);
+});
+
+test('an older Claude mod can retire a live claim without losing it or forwarding a local reply', t => {
+  const { a, b, pair } = setup(t);
+  pair();
+  b('prompt', 'BRG 讨论 各一次 原题', 'b1');
+  const out = b('prompt', 'BRG 插话 额外条件', 'note');
+  assert.equal(out.routed, true);
+  assert.equal(out.active, false);
+  b('finish', 'stale', 'b1');
+  a('prompt', 'BRG 继续', 'a1');
+  assert.match(b('prompt', 'BRG 收取', 'b2').context, /原题.*额外条件/);
+  b('finish', 'B1', 'b2');
+  assert.match(a('prompt', 'BRG 收取', 'a2').context, /Codex 0\/1.*Claude Code 1\/1/);
+});
+
+test('pause, interruption and inactivity preserve the speaker, disconnect discards outstanding work', t => {
   const { a, b, calls, options, pair } = setup(t);
   pair();
   a('prompt', 'BRG 讨论 t');
   b('prompt', 'BRG 暂停');
   a('finish', '不可转发');
   assert.equal(b('poll').notice, undefined);
-  b('prompt', 'BRG 继续 补充');
-  b('interrupt');
-  b('finish', '不可转发');
-  assert.equal(calls.length, 0);
-  b('prompt', 'BRG 继续');
-  b('finish', '迟到');
+  assert.equal(b('prompt', 'BRG 继续 补充').context, undefined);
+  assert.equal(calls.length, 1);
+  assert.match(a('accept', '', 'a1', calls[0][1]).context, /补充/);
+  a('interrupt', '', 'a1');
+  a('finish', '不可转发', 'a1');
+  assert.equal(b('poll').notice, undefined);
+  assert.match(a('prompt', 'BRG 继续', 'a2').context, /补充/);
+  a('finish', '迟到', 'a2');
+  const old = b('poll').notice;
+  assert.ok(old);
   options.now += 601_000;
-  assert.equal(a('accept', '', 't2', calls[0][1]).context, undefined);
+  assert.equal(b('accept', '', 'b2', old).context, undefined);
   assert.equal(b('prompt', 'private').active, false);
+  assert.match(b('prompt', 'BRG 继续', 'b3').context, /迟到/);
   a('prompt', 'BRG 讨论 t', 't3');
   a('finish', '取消', 't3');
   b('prompt', 'BRG 断开');
@@ -119,14 +230,18 @@ test('a dropped Claude submission can be retrieved, but a late retry cannot over
   a('finish', 'x');
   const id = b('poll').notice;
   b('accept', '', 't2', id);
+  a('prompt', 'BRG 插话 核对样本', 'note');
   b('retry', '', 't2');
   assert.equal(b('poll').notice, id);
-  b('accept', '', 't3', id);
+  assert.match(b('accept', '', 't3', id).context, /核对样本/);
   a('prompt', 'correction', 't4');
   b('retry', '', 't3');
   assert.equal(b('poll').notice, undefined);
   a('finish', 'new answer', 't4');
-  assert.match(b('prompt', 'BRG 收取').context, /correction.*new answer/);
+  assert.equal(b('poll').notice, undefined);
+  const resumed = b('prompt', 'BRG 继续', 't5');
+  assert.match(resumed.context, /"reply":"x"/);
+  assert.doesNotMatch(resumed.context, /correction|new answer/);
 });
 
 for (const [starter, settings, each, summary] of [
@@ -224,27 +339,69 @@ test('a dropped Claude self-summary can be retried once without another debate t
   assert.equal(calls.length, 0);
 });
 
-test('an interjection after the last turn is routed without granting either side extra turns', t => {
+test('a local question wins over an automatic summary retry without duplicating a delivered summary', t => {
+  for (const action of ['retry', 'delivered']) {
+    const { a, b, pair } = setup(t);
+    pair();
+    a('prompt', 'BRG 讨论 各1次 Fable总结 原题');
+    a('finish', '甲');
+    b('prompt', 'BRG 收取', 'b1');
+    b('finish', '乙', 'b1');
+    assert.match(b('accept', '', 's', b('poll').notice).context, /唯一一次总结/);
+    b('prompt', '先修插件', 'local');
+    b(action, '', 's');
+    assert.equal(b('poll').notice, undefined);
+    const resume = b('prompt', 'BRG 继续', 'resume');
+    if (action === 'retry') {
+      assert.match(resume.context, /唯一一次总结/);
+      assert.doesNotMatch(resume.context, /先修插件/);
+    } else assert.equal(resume.context, undefined);
+  }
+});
+
+test('exhausted side can add context without new turns, including at summary time', t => {
   const { a, b, pair, calls } = setup(t);
   pair();
-  a('prompt', 'BRG 讨论 话题，双方各发言一次，最后由你做总结。');
-  a('finish', '甲');
+  a('prompt', 'BRG 讨论 话题，双方各发言一次，最后由你做总结。', 'a1');
+  a('finish', '甲', 'a1');
   const old = b('poll').notice;
-  const edit = a('prompt', '补充条件', 'edit');
-  assert.equal(edit.routed, true);
-  assert.equal(edit.context, undefined);
+  assert.equal(a('prompt', 'BRG 插话 补充条件', 'edit').context, undefined);
   a('finish', '额外发言', 'edit');
-  assert.equal(b('accept', '', 'stale', old).context, undefined);
-  const next = b('prompt', 'BRG 收取', 'b');
+  const next = b('accept', '', 'b', old);
   assert.match(next.context, /甲.*补充条件/);
   b('finish', '乙', 'b');
-  const firstSummary = calls.at(-1)[1];
-  assert.equal(b('prompt', '总结时考虑成本', 'edit2').routed, true);
-  assert.equal(a('accept', '', 'stale', firstSummary).context, undefined);
-  const last = a('accept', '', 'summary', calls.at(-1)[1]);
+  assert.equal(b('prompt', 'BRG 补充 总结时考虑成本', 'edit2').context, undefined);
+  assert.equal(calls.length, 1);
+  const last = a('accept', '', 'summary', calls[0][1]);
   assert.equal(last.active, false);
   assert.match(last.context, /乙.*总结时考虑成本/);
   assert.match(b('prompt', 'BRG 状态').info, /Codex 1\/1.*Claude Code 1\/1.*Codex 总结/);
+  assert.equal(a('prompt', 'BRG 继续', 'extra').context, undefined);
+  assert.equal(a('prompt', 'BRG 插话 再来一次', 'extra').context, undefined);
+});
+
+test('local request after the last turn never routes or consumes the queued summary', t => {
+  const { a, b, pair, calls } = setup(t);
+  pair();
+  a('prompt', 'BRG 讨论 各一次 话题', 'a');
+  a('finish', '甲', 'a');
+  const local = a('prompt', '修插件', 'local');
+  assert.equal(local.routed, undefined);
+  assert.equal(local.context, undefined);
+  a('finish', 'private', 'local');
+  const restored = b('prompt', 'BRG 继续', 'b');
+  assert.match(restored.context, /甲/);
+  assert.doesNotMatch(restored.context, /private|修插件/);
+  b('finish', '乙', 'b');
+  const stale = calls.at(-1)[1];
+  b('prompt', '我的截图', 'extra');
+  assert.equal(a('accept', '', 's0', stale).context, undefined);
+  b('prompt', 'BRG 继续', 'r');
+  const last = a('accept', '', 's1', calls.at(-1)[1]);
+  assert.match(last.context, /唯一一次总结/);
+  assert.match(last.context, /乙/);
+  assert.doesNotMatch(last.context, /我的截图/);
+  assert.equal(a('prompt', 'BRG 继续', 's2').context, undefined);
 });
 
 test('only a new discussion sets options, and duplicate or missing options do not create turns', t => {
