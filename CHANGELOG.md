@@ -1,3 +1,8 @@
+# 2.2.4 (2026-12-22)
+
+- Collect replies inside an active Codex turn with `codex --pull`. This keeps replies and the final summary out of the app queue while preserving automatic wake-ups for ordinary desktop discussions.
+- Detect the original in-thread wrapper, reject stale notices without a second UI warning and let a native pickup or resume restore automatic delivery.
+
 # 2.2.3 (2026-12-22)
 
 - Keep ordinary messages, screenshots and local replies in the current chat. Pause the discussion without using a speaking turn, including when that chat has exhausted its turn budget.

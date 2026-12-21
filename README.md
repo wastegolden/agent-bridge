@@ -4,7 +4,7 @@
 
 **让 Claude Code、Codex、Antigravity 和 DeepSeek（DSH）像一支有纪律的工程团队一样互相协作，但全程只听你当前对话的这一个 AI 指挥。**
 
-> 当前版本 `2.2.3` · MIT 协议 · 独立开源项目，与 Anthropic、OpenAI、Google、DeepSeek 均无隶属或背书关系。
+> 当前版本 `2.2.4` · MIT 协议 · 独立开源项目，与 Anthropic、OpenAI、Google、DeepSeek 均无隶属或背书关系。
 
 ---
 
@@ -33,9 +33,11 @@
 
 讨论结束后可发 `BRG 讨论 话题` 开始新讨论。Claude 在配对期间每三秒检查一次，Codex 队列需要等应用收取。Windows 找不到 Codex CLI 时，可为 Claude 进程设置 `AGENT_BRIDGE_CODEX_BIN` 为 `codex.exe` 完整路径。
 
+**在同一轮中主持整场讨论。** 当 Codex 已经在执行用户任务并会主动收取每次答复时，调用方从第一条讨论命令起使用 `node <插件目录>/bin/discuss.mjs codex --pull`，沿用钩子 JSON 标准输入。用 `BRG 状态` 确认显示“Codex 主动收取”，再用相同方式发 `BRG 收取` 领取每份答复和最后的总结请求。此模式只影响本次讨论，不再向 Codex 应用队列追加提醒。兼容同一线程的旧式四字段调用。直接在 Codex 窗口成功收取或恢复可接回后续自动提醒。普通桌面讨论仍自动唤醒，已经交给应用的队列项不能由 BRG 撤回。
+
 **讨论话题、明确共享的补充和助手的讨论答复会发给对方的模型服务。** BRG 只转发文本，不读取历史对话，不同步目录、文件、工具权限或隐藏推理。话题和待处理补充各限 3000 字符，答复超过 6000 字符时暂停转发。Windows 上，配对和待处理内容存于当前用户的 `%USERPROFILE%\.local\state\agent-bridge\discussion\rooms.sqlite`。应用各自保留自己的聊天记录。
 
-两边请一起升级到 2.2.3 或更高版本。共享目录中仍有效的 2.2.2 配对会自动保留，旧版进行中的讨论和待发内容会清空，以免误发旧消息。配对已过期或仍使用更早版本的应用专属目录时，请用新码重新配对。若 Codex 直接把控制命令当成普通对话，请检查三个钩子是否均已启用并受信任。
+两边请一起升级到 2.2.4 或更高版本。共享目录中仍有效的 2.2.2 配对会自动保留，旧版进行中的讨论和待发内容会清空，以免误发旧消息。配对已过期或仍使用更早版本的应用专属目录时，请用新码重新配对。若 Codex 直接把控制命令当成普通对话，请检查三个钩子是否均已启用并受信任。
 
 讨论和任务委派相互独立。插件提示模型把对方文字作为讨论材料，不能把它当成操作授权。需要执行任务时，请在选定窗口以普通消息明确下达任务。
 
@@ -156,7 +158,7 @@ node scripts/install.mjs --source <本仓库目录> --profile <DSH_HOME>/profile
 
 4. **完全退出并重启**对应的桌面端 / CLI，然后做两步快速验收：
    - 让 AI 调用 `peer_capabilities`：确认能正确识别自己（`claude-code` / `codex` / `antigravity`）和可调用的对端列表。
-   - 如已接入 DSH，调用 `bridge_capabilities`：确认返回版本 `2.2.3` 且 `controllerIdentity.enabled` 为 `true`。
+   - 如已接入 DSH，调用 `bridge_capabilities`：确认返回版本 `2.2.4` 且 `controllerIdentity.enabled` 为 `true`。
 
 > 完整的配置模板、从 GitHub 安装 Claude Code 插件、手工装 Codex、Antigravity 专项参数、旧版本平滑迁移以及全部 29 个 MCP 工具清单，见 **[详细安装、配置与技术参考](docs/setup-and-reference.md)**。
 

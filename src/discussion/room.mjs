@@ -67,7 +67,9 @@ function enqueue(state, preferred, data) {
   const speaker = nextSpeaker(state.plan, preferred);
   const to = speaker ?? state.plan.summary;
   state.pending = { id: randomUUID(), to, summary: !speaker, data };
-  return to === 'codex' ? { wake: state.pending.id } : {};
+  // Decide before the transaction commits. A later manual pickup cannot
+  // retract a queue entry that the app will treat as a new user prompt.
+  return to === 'codex' && !state.plan.codexPull ? { wake: state.pending.id } : {};
 }
 
 function guidance(data, plan, side, last = false) {
@@ -118,6 +120,7 @@ function claim(state, envelope, side, turn, automatic) {
   delete state.held;
   if (summary) {
     state.plan.done = true;
+    delete state.plan.codexPull;
     pause(state);
   } else state.turn = { side, id: turn, data };
   if (side === 'claude' && automatic) state.delivery = { turn, envelope };
@@ -134,12 +137,21 @@ function step(room, state, input, side, now) {
   const mine = state.turn?.side === side && turn === state.turn.id;
   const pending = state.pending?.to === side ? state.pending : undefined;
 
+  // Only the Codex consumer may select how *its* next replies arrive.
+  // A Claude resume, failed pickup or status check must not steal the mode.
+  function selectDelivery() {
+    if (side !== 'codex' || typeof input.pull !== 'boolean') return;
+    if (input.pull) state.plan.codexPull = true;
+    else delete state.plan.codexPull;
+  }
+
   if (cmd === '状态') {
     if (!room.claude) return info('BRG 等待 Claude 加入，配对码 ' + room.code + '。');
     const mode = !state.active ? state.plan?.done ? '已结束' : state.held ? '暂停 · 待 ' + names[state.held.to] + (state.held.summary ? ' 总结' : ' 发言') : '暂停'
       : pending ? '有待收消息，可输入 BRG 收取'
       : state.pending ? '等待对面收取' : state.turn ? names[state.turn.side] + ' 正在回答' : '等待发言';
-    return info('BRG 已配对 · ' + mode + (state.plan ? ' · ' + progress(state.plan) : ''));
+    return info('BRG 已配对 · ' + mode + (state.plan ? ' · ' + progress(state.plan) : '')
+      + (state.plan?.codexPull ? ' · Codex 主动收取' : ''));
   }
   if (cmd === '暂停') {
     pause(state);
@@ -192,6 +204,7 @@ function step(room, state, input, side, now) {
   if (event === 'poll') return pending ? { notice: pending.id } : {};
   if (event === 'accept' || cmd === '收取') {
     if (!validTurn || !pending || (event === 'accept' && pending.id !== id)) return info('BRG 消息已失效或已被收取。');
+    if (cmd === '收取') selectDelivery();
     return claim(state, pending, side, turn, event === 'accept');
   }
   if (event !== 'prompt') return {};
@@ -215,6 +228,7 @@ function step(room, state, input, side, now) {
     delete state.note;
     delete state.delivery;
     state.plan = result.plan;
+    selectDelivery();
     state.active = true;
     state.until = now + 10 * MINUTE;
     const data = { human: result.topic };
@@ -251,6 +265,7 @@ function step(room, state, input, side, now) {
   if (data.supplement?.length > 3000) return info('BRG 未恢复。待处理补充合计不能超过 3000 字符。');
   delete state.held;
   delete state.note;
+  selectDelivery();
   state.active = true;
   state.until = now + 10 * MINUTE;
   if (to !== side) {

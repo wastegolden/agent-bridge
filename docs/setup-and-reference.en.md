@@ -4,7 +4,7 @@
 
 This guide covers full installation, manual setup, configuration templates, migration from older versions, and the complete tool and security reference. If you just want a clear overview of what Agent Bridge does, read [README.en.md](../README.en.md) first.
 
-> Baseline version: **2.2.3** (Node.js 24+, verified on Windows with DSH 0.2.0-rc.2).
+> Baseline version: **2.2.4** (Node.js 24+, verified on Windows with DSH 0.2.0-rc.2).
 
 ---
 
@@ -281,7 +281,7 @@ Key fields:
 
 ## 7. Post-Install Verification & Smoke Tests
 
-1. **Check DSH host**: call `bridge_capabilities` and confirm `version` is `2.2.3`, `controllerIdentity.enabled === true`, `schemaVersion === 1`, and `self` / `admin` match the active controller.
+1. **Check DSH host**: call `bridge_capabilities` and confirm `version` is `2.2.4`, `controllerIdentity.enabled === true`, `schemaVersion === 1`, and `self` / `admin` match the active controller.
 2. **Check peer surface**: call `peer_capabilities` and confirm `self` (`claude-code` / `codex` / `antigravity`), `chain`, allowed peer modes, and model/effort capabilities.
 3. **Check clean environment**: verify User- and root Process-level `DSH_MCP_TOKEN` is removed and desktop apps were fully restarted.
 4. **Two-direction delegate smoke test (recommended after upgrades)**:

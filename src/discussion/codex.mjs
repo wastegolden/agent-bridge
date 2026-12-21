@@ -8,7 +8,7 @@ function block(reason) {
   return { decision: 'block', reason, systemMessage: reason };
 }
 
-export function codexHook(input, dispatch) {
+export function codexHook(input, dispatch, { pull = false } = {}) {
   const { session_id: session, turn_id: turn, hook_event_name: name } = input ?? {};
   if (input?.agent_id || input?.agent_type || !session || !turn) return {};
 
@@ -33,9 +33,12 @@ export function codexHook(input, dispatch) {
       // the destination, check freshness and consume the local pending item.
       const { info, context } = marker
         ? dispatch({ session, turn, event: 'accept', id: marker[1] })
-        : dispatch({ session, turn, event: 'prompt', text: input.prompt });
+        : dispatch({ session, turn, event: 'prompt', text: input.prompt, pull });
       if (!context) {
-        return block(info || 'BRG 已忽略失效的讨论通知或命令。');
+        // A stale pointer is internal housekeeping. Block it without also
+        // emitting a chat warning. Explicit user controls still get feedback.
+        if (marker) return { decision: 'block', reason: 'BRG 通知已处理或失效。' };
+        return block(info || 'BRG 已忽略失效的讨论命令。');
       }
       return {
         ...(info ? { systemMessage: info } : {}),

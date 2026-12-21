@@ -31,6 +31,64 @@ function setup(t) {
   return { a, b, c, codex, claude, calls, options, invite, pair, file };
 }
 
+test('pull belongs to a discussion, survives notes, idle and peer resume, and releases on native takeover', t => {
+  const { a, b, pair, codex, file, options, calls } = setup(t);
+  pair();
+  const local = (text, pull = false, turn = randomUUID()) =>
+    dispatch(file, 'codex', { event: 'prompt', session: codex, turn, text, pull }, options);
+  local('BRG 讨论 各三次 测试', true, 'a1');
+  assert.match(local('BRG 状态').info, /主动收取/);
+  assert.equal(local('BRG 收取').context, undefined);
+  local('BRG 插话 保留');
+  a('finish', 'A1', 'a1');
+  b('prompt', 'BRG 收取', 'b1');
+  b('finish', 'B1', 'b1');
+  assert.equal(calls.length, 0);
+  options.now += 601_000;
+  assert.equal(local('BRG 状态').active, false);
+  b('prompt', 'BRG 继续 附注');
+  assert.equal(calls.length, 0);
+  assert.match(local('BRG 收取', true, 'a2').context, /附注/);
+  a('finish', 'A2', 'a2');
+  b('prompt', 'BRG 收取', 'b2');
+  b('finish', 'B2', 'b2');
+  assert.equal(calls.length, 0);
+  // The user picks up the parked reply in the actual app. Future turns wake.
+  assert.match(local('BRG 收取', false, 'a3').context, /B2/);
+  assert.doesNotMatch(local('BRG 状态').info, /主动收取/);
+  a('finish', 'A3', 'a3');
+  b('prompt', 'BRG 收取', 'b3');
+  b('finish', 'B3', 'b3');
+  assert.equal(calls.length, 1);
+  assert.match(a('accept', '', 'sum', calls[0][1]).context, /唯一一次总结/);
+});
+
+test('pull can resume a paused discussion without queueing a Codex self-summary or affecting another room', t => {
+  const { a, b, pair, codex, file, options, calls } = setup(t);
+  pair();
+  const other = randomUUID(), peer = randomUUID();
+  const send = (side, session, text, event = 'prompt') =>
+    dispatch(file, side, { session, event, text, turn: randomUUID() }, options);
+  const code = send('codex', other, 'BRG 配对').info.match(/\d{8}/)[0];
+  send('claude', peer, 'BRG 加入 ' + code);
+  b('prompt', 'BRG 讨论 各1次 Codex总结 测试', 'b1');
+  b('finish', 'B1', 'b1');
+  assert.equal(calls.length, 1);
+  a('prompt', '暂停处理私事');
+  const resume = dispatch(file, 'codex',
+    { session: codex, event: 'prompt', text: 'BRG 继续', turn: 'a1', pull: true }, options);
+  assert.match(resume.context, /B1/);
+  a('finish', 'A1', 'a1');
+  assert.equal(calls.length, 1);
+  assert.equal(a('accept', '', 'late', calls[0][1]).context, undefined);
+  dispatch(file, 'claude', { session: peer, event: 'prompt', text: 'BRG 讨论 另一个房间', turn: 'b', pull: true }, options);
+  dispatch(file, 'claude', { session: peer, event: 'finish', text: '另一条', turn: 'b' }, options);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1][0], other);
+  assert.match(a('prompt', 'BRG 收取', 'sum').context, /唯一一次总结/);
+  assert.doesNotMatch(a('prompt', 'BRG 状态').info, /主动收取/);
+});
+
 test('a single expiring invite pairs just two sessions, initially paused', t => {
   const { a, b, c, options, file, invite, pair } = setup(t);
   assert.equal(a('prompt', 'local only').active, false);

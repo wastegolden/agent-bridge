@@ -12,7 +12,7 @@ export { ARTIFACT_STATE_ENUM, ARTIFACT_STATE_SCHEMA, CHECKS_SCHEMA };
 
 const object = properties => ({type:'object',properties,additionalProperties:false});
 // Advertised bridge release identity matches the plugin release.
-export const BRIDGE_VERSION='2.2.3';
+export const BRIDGE_VERSION='2.2.4';
 const str={type:'string'};const num={type:'integer'};const bool={type:'boolean'};
 const taskArgs={taskId:str};
 const boardDeliverySchema={...object({deliveryId:{type:'string',minLength:1,maxLength:200},

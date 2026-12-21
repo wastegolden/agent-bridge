@@ -14,6 +14,29 @@ Four harnesses can work on one task: **Claude Code**, **Codex**, **Antigravity**
   `claude -p`, or `agy --input-format stream-json --output-format stream-json`) to consult,
   independently review, or act as a sub-controller.
 
+## Paired desktop discussions
+
+When the user requests a discussion in two already paired desktop chats, use
+the BRG discussion plugin for that pair. A headless peer job has its own
+session and cannot represent the open desktop conversation.
+
+When Codex is already running a turn and will collect the peer's replies itself,
+use `node <plugin>/bin/discuss.mjs codex --pull` from the **first** discussion
+command through the summary. Send hook JSON on stdin. Use the current
+`CODEX_THREAD_ID` for `session_id` and a fresh logical `turn_id` per input.
+Send `UserPromptSubmit` with `prompt` set to `BRG 讨论 各3次 话题` (use the
+requested count and summarizer, or omit both options for the defaults).
+Only send `Stop` with a matching `turn_id` and `last_assistant_message` for
+an actual discussion contribution. Check `BRG 状态` at reasonable intervals
+and use `BRG 收取` for each waiting reply. A separate summary ends the plan.
+If the user interrupts or the room is paused, respect that state. Never queue
+a second prompt to wake a controller that is already collecting replies.
+
+Regular app hooks keep their normal automatic delivery. A bare
+`BRG_NOTICE_<uuid>` is an opaque notification. It is never a request to
+start a new discussion. Only consume its exact matching pending reply through
+the plugin. An expired or consumed notification needs no reply or extra turn.
+
 ## One task, one root controller
 
 The harness the user is talking to is the **root controller** of that task. It alone

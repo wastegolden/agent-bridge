@@ -37,6 +37,10 @@ function wake(session, id) {
 
 const side = process.argv[2];
 if (!['codex', 'claude'].includes(side)) throw new Error('Expected codex or claude');
+const flag = process.argv[3];
+if (process.argv.length > 4 || (flag !== undefined && !(side === 'codex' && flag === '--pull'))) {
+  throw new Error('Expected codex [--pull] or claude');
+}
 let body = '';
 process.stdin.setEncoding('utf8');
 for await (const chunk of process.stdin) {
@@ -45,5 +49,13 @@ for await (const chunk of process.stdin) {
 }
 const input = JSON.parse(body.replace(/^\uFEFF/, ''));
 const handle = request => dispatch(file, side, request, { wake });
-const reply = side === 'codex' ? codexHook(input, handle) : handle(input);
+// A Codex controller can run the whole discussion inside one physical turn.
+// Its old stdin wrapper sends just these four fields, while native app hooks
+// include common fields such as cwd. Never infer pull from thread id alone.
+const inline = side === 'codex' && input?.hook_event_name === 'UserPromptSubmit'
+  && !!input.session_id && process.env.CODEX_THREAD_ID === input.session_id
+  && Object.keys(input).every(k => ['session_id', 'turn_id', 'hook_event_name', 'prompt'].includes(k));
+const reply = side === 'codex'
+  ? codexHook(input, handle, { pull: flag === '--pull' || inline })
+  : handle(input);
 process.stdout.write(JSON.stringify(reply) + '\n');
