@@ -85,3 +85,38 @@ test('native hooks and other processes keep automatic delivery, stale markers ca
   assert.equal(prompt(fresh[3]).decision, 'block');
   assert.equal(wakes().length, 2);
 });
+
+test('--web in pull mode enables public search only on each first turn, including a delivery retry', t => {
+  const { prompt, stop, claude, wakes } = clients(t);
+  const pull = (text, turn) => prompt(text, turn, 'pull').hookSpecificOutput.additionalContext;
+  const first = pull('BRG 讨论 --web 各2次 比较两篇论文', 'a1');
+  assert.match(first, /公开网页检索/);
+  assert.match(first, /第 1 次发言/);
+  assert.match(prompt('BRG 状态').reason, /首轮联网/);
+  stop('a1', '来源 https://example.org/a');
+
+  const pending = claude('poll').notice;
+  const initial = claude('accept', '', 'dropped', pending).context;
+  assert.match(initial, /公开网页检索/);
+  assert.match(initial, /第 1 次发言/);
+  assert.ok(initial.includes('https://example.org/a'));
+  claude('retry', '', 'dropped');
+  assert.equal(claude('accept', '', 'b1', claude('poll').notice).context, initial);
+  claude('finish', '来源 https://example.org/b', 'b1');
+
+  const second = pull('BRG 收取', 'a2');
+  assert.ok(second.includes('https://example.org/b'));
+  stop('a2', '比较两篇论文的证据');
+  const reply = claude('accept', '', 'b2', claude('poll').notice).context;
+  assert.match(reply, /比较两篇论文的证据/);
+  claude('finish', '结论见 https://example.org/b#results', 'b2');
+  const summary = pull('BRG 收取', 'summary');
+  for (const context of [second, reply, summary]) {
+    assert.match(context, /不要调用工具/);
+    assert.doesNotMatch(context, /公开网页检索/);
+  }
+  assert.match(summary, /2\/2.*2\/2[\s\S]*唯一一次总结/);
+  assert.ok(summary.includes('https://example.org/b#results'));
+  assert.equal(prompt('BRG 收取', 'late', 'pull').hookSpecificOutput, undefined);
+  assert.deepEqual(wakes(), []);
+});

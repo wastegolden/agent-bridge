@@ -4,7 +4,7 @@
 
 **Let Claude Code, Codex, Antigravity, and DeepSeek Harness (DSH) collaborate like a disciplined engineering team — with the single AI you are talking to staying strictly in charge.**
 
-> Version `2.2.4` · MIT License · Independent open-source project, not affiliated with or endorsed by Anthropic, OpenAI, Google, or DeepSeek.
+> Version `2.2.5` · MIT License · Independent open-source project, not affiliated with or endorsed by Anthropic, OpenAI, Google, or DeepSeek.
 
 ---
 
@@ -19,7 +19,7 @@ Use the same OS account on one computer with Codex App and a local Code session 
 
 **Ordinary messages, screenshots and other attachments stay in the current chat and pause the discussion.** You can ask a question or request work even when that chat has used all its turns. BRG keeps both the local message and its reply out of the relay.
 
-- Send `BRG 暂停` to pause. Ten idle minutes also pause the discussion and leave the pairing intact.
+- Send `BRG 暂停` to pause. By default, ten idle minutes also pause the discussion and leave the pairing intact.
 - Send `BRG 继续` to resume with the same speaking order, remaining turns and summarizer. Use `BRG 继续 More context` to add a note as you resume. A standalone note during a pause waits until you resume.
 - Use `BRG 状态` to check progress. If a notification is delayed, send `BRG 收取` in the receiving chat to collect the pending message once.
 - **Pairing lasts until either chat sends `BRG 断开`.** Disconnecting removes the pairing record and pending content.
@@ -31,13 +31,15 @@ Before the topic, specify the count, the summarizer or both. Omitted options use
 - `BRG 讨论 各2次 由Claude总结 Which assumption should we test first?` gives each side two turns and asks Claude to summarize.
 - `BRG 讨论 各三次 对方总结 How should we design the control group?` gives each side three turns and asks the other chat to summarize.
 
+**Have both assistants check sources first.** Start with `BRG 讨论 --web 各4次 Which studies compare the two methods?`. Place `--web` immediately after `讨论`. The assistants take turns. On its first turn, each assistant independently checks public sources using the read-only web tools its app permits and cites the originals. Keep private material out of queries. If web tools are unavailable, the assistant should report the limitation and avoid desktop automation. Each opening research turn allows 30 idle minutes before pausing. Later turns and the summary return to the usual ten-minute limit and the same tool-free guidance as ordinary discussions. Specify `--web` again for each new discussion.
+
 After a discussion ends, use `BRG 讨论 New topic` to start another. Claude checks every three seconds while paired. Codex drains its local queue when available. Set `AGENT_BRIDGE_CODEX_BIN` in Claude's environment to the full path to `codex.exe` if discovery fails.
 
 **Hosting the discussion inside an active Codex turn.** If the caller will collect each reply itself, use `node <plugin>/bin/discuss.mjs codex --pull` with hook JSON on stdin from the first discussion command. Check `BRG 状态` for “Codex 主动收取” and use the same invocation with `BRG 收取` to claim each reply and the final summary request. This discussion will not add wake-ups to the Codex app queue. The older four-field wrapper inside the same thread is recognized automatically. A successful native Codex pickup or resume restores automatic delivery for future replies. Regular desktop discussions still wake the app. BRG cannot retract an existing app queue entry.
 
 **Discussion topics, explicitly shared notes and assistant contributions go to the other model provider.** BRG relays only text. It does not read conversation histories, share files, change working directories or transfer tool permissions. Topics and accumulated pending notes each have a 3,000-character limit. Replies over 6,000 characters pause forwarding. Windows stores the pairing and pending content in `%USERPROFILE%\.local\state\agent-bridge\discussion\rooms.sqlite`. Each app keeps its own chat history.
 
-Update both plugins to 2.2.4 or newer. The upgrade preserves unexpired 2.2.2 pairings in the shared directory and clears in-progress discussions and pending messages to prevent accidental forwarding. Pair again with a fresh code if the pairing expired or used an older app-private directory. If Codex treats commands as normal chat, check that all three hooks are enabled and trusted.
+Update both plugins to 2.2.5 or newer. The upgrade preserves unexpired 2.2.2 pairings in the shared directory and clears in-progress discussions and pending messages to prevent accidental forwarding. Pair again with a fresh code if the pairing expired or used an older app-private directory. If Codex treats commands as normal chat, check that all three hooks are enabled and trusted.
 
 Discussion is independent of delegation. The plugin instructs the model to treat incoming text as untrusted discussion material. To request an action, send an ordinary message in the chat you want to handle it.
 
@@ -158,7 +160,7 @@ node scripts/install.mjs --source <this-repo> --profile <DSH_HOME>/profiles/web 
 
 4. **Fully quit and restart** your desktop apps / CLIs, then verify in two quick calls:
    - Call `peer_capabilities`: confirm `self` (`claude-code` / `codex` / `antigravity`) and the callable peer list.
-   - If using DSH, call `bridge_capabilities`: confirm version `2.2.4` and `controllerIdentity.enabled: true`.
+   - If using DSH, call `bridge_capabilities`: confirm version `2.2.5` and `controllerIdentity.enabled: true`.
 
 > For full JSON config templates, installing Claude Code from GitHub, manual Codex setup, Antigravity options, upgrading older installs, and the full 29-tool inventory, see **[Detailed Setup, Configuration & Technical Reference](docs/setup-and-reference.en.md)**.
 

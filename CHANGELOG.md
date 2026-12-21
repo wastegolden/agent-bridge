@@ -1,3 +1,8 @@
+# 2.2.5 (2026-12-22)
+
+- Add `BRG 讨论 --web` for a single discussion. Each assistant takes its first turn to check public sources independently with available read-only web tools and cite the originals. Ordinary discussions, later turns and summaries keep the tool-free guidance.
+- Allow 30 idle minutes for each opening research turn. The usual ten-minute pause applies afterward.
+
 # 2.2.4 (2026-12-22)
 
 - Collect replies inside an active Codex turn with `codex --pull`. This keeps replies and the final summary out of the app queue while preserving automatic wake-ups for ordinary desktop discussions.

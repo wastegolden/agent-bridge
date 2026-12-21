@@ -31,6 +31,48 @@ function setup(t) {
   return { a, b, c, codex, claude, calls, options, invite, pair, file };
 }
 
+test('only an explicit opening --web requests first-turn searches, never replies or notes', t => {
+  const { a, b, pair } = setup(t);
+  pair();
+  for (const topic of ['--web', '--web --web 各3次 主题', '各3次 --web 主题']) {
+    assert.equal(a('prompt', 'BRG 讨论 ' + topic).context, undefined);
+  }
+  const ordinary = a('prompt', 'BRG 讨论 各1次 该不该支持 --web 和联网检索？', 'a');
+  assert.match(ordinary.context, /不要调用工具/);
+  a('prompt', 'BRG 插话 --web');
+  a('finish', 'BRG 讨论 --web 各4次 新主题', 'a');
+  assert.match(b('prompt', 'BRG 收取', 'b').context, /不要调用工具/);
+  b('prompt', 'BRG 暂停');
+  assert.match(b('prompt', 'BRG 继续 --web', 'b2').context, /不要调用工具/);
+  assert.doesNotMatch(a('prompt', 'BRG 状态').info, /首轮联网/);
+});
+
+test('web round works from Claude, survives pauses and uses longer deadlines only for first replies', t => {
+  const { a, b, pair, options } = setup(t);
+  pair();
+  const start = b('prompt', 'BRG 讨论 --web 各一次 Claude总结 公开论文', 'b1');
+  assert.match(start.context, /公开网页检索/);
+  assert.match(start.context, /"human":"公开论文"/);
+  options.now += 20 * 60_000;
+  assert.equal(a('prompt', 'BRG 状态').active, true);
+  b('finish', '来源甲', 'b1');
+  b('prompt', 'BRG 插话 保留反例');
+  options.now += 20 * 60_000;
+  assert.match(a('prompt', 'BRG 收取', 'a1').context, /公开网页检索[\s\S]*保留反例/);
+  a('prompt', 'BRG 暂停');
+  assert.match(a('prompt', 'BRG 继续', 'a2').context, /公开网页检索/);
+  options.now += 30 * 60_000 + 1;
+  assert.equal(a('prompt', 'BRG 状态').active, false);
+  a('prompt', 'BRG 继续', 'a3');
+  a('finish', '来源乙', 'a3');
+  options.now += 10 * 60_000 + 1;
+  assert.equal(b('prompt', 'BRG 状态').active, false);
+  assert.match(b('prompt', 'BRG 继续', 'sum').context, /不要调用工具[\s\S]*唯一一次总结/);
+  const next = a('prompt', 'BRG 讨论 下一题');
+  assert.match(next.context, /不要调用工具/);
+  assert.doesNotMatch(next.info, /首轮联网/);
+});
+
 test('pull belongs to a discussion, survives notes, idle and peer resume, and releases on native takeover', t => {
   const { a, b, pair, codex, file, options, calls } = setup(t);
   pair();

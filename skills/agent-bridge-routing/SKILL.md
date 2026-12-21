@@ -20,6 +20,17 @@ When the user requests a discussion in two already paired desktop chats, use
 the BRG discussion plugin for that pair. A headless peer job has its own
 session and cannot represent the open desktop conversation.
 
+When the user explicitly asks both chats to search online and discuss,
+start with `BRG 讨论 --web 各4次 话题` (use the requested count and summarizer).
+Only use this option for user-requested public research. Each side searches
+independently on its first contribution using its own approved read-only web
+tools, then cites public sources. The two chats still speak in sequence.
+Use generic public queries, keep private material out of searches, and
+report unavailable search honestly. Later contributions and the summary are
+discussion only. Never use desktop automation to deliver prompts or work
+around a missing bridge capability. Use the paired bridge and report gaps.
+Ordinary discussions keep tool-free guidance on every turn.
+
 When Codex is already running a turn and will collect the peer's replies itself,
 use `node <plugin>/bin/discuss.mjs codex --pull` from the **first** discussion
 command through the summary. Send hook JSON on stdin. Use the current
